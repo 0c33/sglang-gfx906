@@ -12,6 +12,7 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 
 # --------------------------------------------------------------------------- #
@@ -202,5 +203,64 @@ def moe_weighted_sum(
     _moe_weighted_sum_kernel[(t, triton.cdiv(h, block))](
         x, topk_weights.contiguous(), topk_ids.contiguous(), out, h,
         K=k, BLOCK=block, num_warps=4,
+    )
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Q8_1 activation blocks for the GGUF MMQ kernels, with ds.y = d * sum(q)
+# --------------------------------------------------------------------------- #
+# The GGUF quantize_row_q8_1 kernel stores ds.y as the float sum of the
+# unquantized block, and the Q4_K/Q4_1/Q5_K... MMQ dot products multiply their
+# per-block minimum by it while the main term uses the int8 values.  The two
+# terms then no longer share one activation, so the activation-quantization
+# error is not centred and grows 2-2.5x (Q4_K expert down projection on
+# gfx906).  The vector kernels take both terms from the int8 values; storing
+# ds.y = d * sum(q) gives the MMQ kernels the same arithmetic.  Same int8
+# values and d as quantize_row_q8_1 (amax / 127, roundf, IEEE divide).
+@triton.jit
+def _quantize_q8_1_kernel(
+    x_ptr, q_ptr, ds_ptr, kx, nb, stride_x,
+    SILU: tl.constexpr, NBLK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    b = tl.program_id(1) * NBLK + tl.arange(0, NBLK)
+    i = tl.arange(0, 32)
+    col = b[:, None] * 32 + i[None, :]
+    mask = (col < kx) & (b[:, None] < nb)
+    if SILU:
+        g = tl.load(x_ptr + row * stride_x + col, mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(x_ptr + row * stride_x + kx + col, mask=mask, other=0.0).to(tl.float32)
+        # the activation's own fp16 rounding (act_and_mul's output), then quantize
+        v = (g * tl.sigmoid(g) * u).to(tl.float16).to(tl.float32)
+    else:
+        v = tl.load(x_ptr + row * stride_x + col, mask=mask, other=0.0).to(tl.float32)
+    amax = tl.max(tl.abs(v), axis=1)
+    d = tl.math.div_rn(amax, 127.0)
+    safe = tl.where(amax == 0.0, 1.0, d)
+    q = libdevice.round(tl.math.div_rn(v, safe[:, None]))
+    q = tl.where(amax[:, None] == 0.0, 0.0, q)
+    s = tl.sum(q, axis=1)
+    bmask = b < nb
+    base = row * nb * 36 + b * 36
+    tl.store(q_ptr + base[:, None] + 4 + i[None, :], q.to(tl.int8), mask=bmask[:, None])
+    dbase = row * nb * 18 + b * 18
+    tl.store(ds_ptr + dbase, d.to(tl.float16), mask=bmask)
+    tl.store(ds_ptr + dbase + 1, (d * s).to(tl.float16), mask=bmask)
+
+
+def quantize_q8_1(x: torch.Tensor, *, silu: bool = False) -> torch.Tensor:
+    """x [rows, k] (silu: [rows, 2k] gate|up) -> int32 [rows, ceil(k/512)*512/32*9],
+    the block_q8_1 rows ggml_moe_a8 / ggml_mul_mat_a8 take as quant_x."""
+    assert x.dim() == 2 and x.stride(-1) == 1
+    kx = x.shape[1] // 2 if silu else x.shape[1]
+    nb = (kx + 511) // 512 * 16
+    out = torch.empty((x.shape[0], nb * 9), dtype=torch.int32, device=x.device)
+    if x.shape[0] == 0:
+        return out
+    nblk = 8
+    _quantize_q8_1_kernel[(x.shape[0], triton.cdiv(nb, nblk))](
+        x, out.view(torch.int8), out.view(torch.float16), kx, nb, x.stride(0),
+        SILU=silu, NBLK=nblk, num_warps=4,
     )
     return out

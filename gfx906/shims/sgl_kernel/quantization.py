@@ -218,10 +218,14 @@ if GFX906_GGUF_KERNELS:
         return _gguf_ops.ggml_moe_a8_vec(X, W, topk_ids, top_k, type, row, tokens)
 
     def ggml_moe_a8(X, W, sorted_token_ids, expert_ids,  # noqa: F811
-                    num_tokens_post_padded, type, row, top_k, tokens):
+                    num_tokens_post_padded, type, row, top_k, tokens,
+                    block_size=0, fused_silu=False, quant_x=None):
+        # block_size 32 / 64: the gfx906 grouped prefill tiles (fp16 X only);
+        # 0: the per-type legacy MMQ tile.
         return _gguf_ops.ggml_moe_a8(X, W, sorted_token_ids, expert_ids,
                                      num_tokens_post_padded, type, row, top_k,
-                                     tokens)
+                                     tokens, block_size=block_size,
+                                     fused_silu=fused_silu, quant_x=quant_x)
 
     def ggml_moe_get_block_size(type):
         return int(_gguf_ops.ggml_moe_get_block_size(type))

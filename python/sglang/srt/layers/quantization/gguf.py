@@ -366,6 +366,137 @@ def _q8_split_mul_mat(x: torch.Tensor, w: torch.Tensor, k: int) -> torch.Tensor:
     return fused_mul_mat_gguf(x, q8_0_gfx906.to_gguf(w, k), int(WeightType.Q8_0))
 
 
+# gfx906 grouped MoE prefill (ttdxq/gfx906-vllm's ggml_moe_a8 with 32/64-token
+# tiles): expert types with an MMQ MoE kernel, and the heuristics of its
+# _gguf_moe_use_mmq / _gguf_moe_prefill_token_tile.
+_HIP_IQ_MOE_MMQ_TYPES = {
+    WeightType.IQ2_XS,
+    WeightType.IQ2_S,
+    WeightType.IQ3_XXS,
+    WeightType.IQ3_S,
+    WeightType.IQ4_XS,
+    WeightType.IQ4_NL,
+}
+_HIP_MOE_MMQ_TYPES = STANDARD_QUANT_TYPES | KQUANT_TYPES | _HIP_IQ_MOE_MMQ_TYPES
+# Below ~56 tokens the vector kernel is faster (IQ3_S/IQ4_XS gate-up + Q4_K down,
+# gfx906/tests/tune_moe_mmq_threshold.py); captured graphs always keep it.
+_HIP_MOE_MMQ_MIN_TOKENS = 64
+
+
+def _hip_moe_use_mmq(qweight_type: int, num_tokens: int) -> bool:
+    return qweight_type in _HIP_MOE_MMQ_TYPES and num_tokens >= _HIP_MOE_MMQ_MIN_TOKENS
+
+
+def _hip_moe_token_tile(
+    x: torch.Tensor, qweight_type: int, routed: int, experts: int, rows: int
+) -> int:
+    """Grouped tile (0 = the type's legacy MMQ tile), as gfx906-vllm picks it."""
+    if (
+        x.dtype != torch.float16
+        or qweight_type not in _HIP_MOE_MMQ_TYPES
+        or x.shape[1] < 256
+        or rows < 256
+        or routed < 24 * experts
+    ):
+        return 0
+    if qweight_type in (8, 12):  # Q8_0, Q4_K: the original tile is faster
+        return 0
+    if qweight_type == WeightType.IQ4_NL and x.shape[1] <= 512 and routed >= 32 * experts:
+        return 32
+    if qweight_type in (2, 3, 10, 13, 14, 20, 23) and routed < 48 * experts:
+        return 0
+    if qweight_type in (2, 3, 6, 7):
+        return 64
+    return 32
+
+
+def _moe_align_block_size_torch(
+    topk_ids: torch.Tensor, block_size: int, num_experts: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """moe_align_block_size in torch ops, without a host sync: token slots
+    sorted by expert, each expert padded to whole blocks with the sentinel
+    ``topk_ids.numel()``; expert -1 for blocks past the end; negative (inactive)
+    ids are dropped."""
+    device = topk_ids.device
+    flat = topk_ids.reshape(-1).to(torch.int64)
+    numel = flat.numel()
+    bucket = torch.where(flat < 0, num_experts, flat)
+    counts = torch.zeros(num_experts + 1, dtype=torch.int64, device=device)
+    counts.scatter_add_(0, bucket, torch.ones_like(bucket))
+    padded = (counts[:num_experts] + block_size - 1) // block_size * block_size
+    ends = torch.cumsum(padded, 0)
+    starts = ends - padded
+    max_padded = numel + num_experts * (block_size - 1)
+    max_padded = (max_padded + block_size - 1) // block_size * block_size
+    # one spare slot past the end takes the dropped (inactive) slots
+    sorted_ids = torch.full((max_padded + 1,), numel, dtype=torch.int32, device=device)
+    order = torch.argsort(bucket, stable=True)
+    sorted_experts = bucket[order]
+    first = torch.cumsum(counts, 0) - counts
+    rank = torch.arange(numel, device=device) - first[sorted_experts]
+    dst = torch.where(
+        sorted_experts < num_experts,
+        starts[sorted_experts.clamp(max=num_experts - 1)] + rank,
+        max_padded,
+    )
+    sorted_ids.scatter_(0, dst, order.to(torch.int32))
+    block_start = torch.arange(max_padded // block_size, device=device) * block_size
+    total = ends[-1:]
+    expert_ids = torch.searchsorted(ends, block_start, right=True)
+    expert_ids = torch.where(block_start < total, expert_ids, -1).to(torch.int32)
+    return sorted_ids[:max_padded], expert_ids, total.to(torch.int32)
+
+
+def _hip_fused_moe_mmq(
+    x: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    qweight_type: int,
+    qweight_type2: int,
+    activation: str,
+) -> torch.Tensor:
+    """gfx906 prefill MoE: grouped MMQ over expert-sorted token blocks, so each
+    expert's weights are read once per tile of tokens instead of once per token.
+    The activations go in as Q8_1 blocks whose sum is the int8 values' own
+    (quantize_q8_1), the arithmetic of the vector kernels."""
+    from sglang.kernels.ops.gfx906_ops import moe_weighted_sum, quantize_q8_1
+
+    num_tokens = x.shape[0]
+    num_experts = w1.shape[0]
+    top_k = topk_ids.shape[1]
+    routed = topk_ids.numel()
+    alignments = {}
+
+    def mmq(cols, quant_x, weight, weight_type, product_top_k, tokens):
+        shape = x.new_empty((0, cols))
+        tile = _hip_moe_token_tile(shape, weight_type, routed, num_experts, weight.shape[1])
+        block = tile or ggml_moe_get_block_size(weight_type)
+        if block not in alignments:
+            alignments[block] = _moe_align_block_size_torch(topk_ids, block, num_experts)
+        return ggml_moe_a8(
+            shape,
+            weight,
+            *alignments[block],
+            weight_type,
+            weight.shape[1],
+            product_top_k,
+            tokens,
+            block_size=tile,
+            quant_x=quant_x,
+        )
+
+    out = mmq(x.shape[1], quantize_q8_1(x), w1, qweight_type, top_k, num_tokens)
+    inter = out.shape[1] // 2
+    quant = quantize_q8_1(out, silu=True)
+    del out
+    out = mmq(inter, quant, w2, qweight_type2, 1, routed)
+    result = torch.empty_like(x)
+    moe_weighted_sum(out, topk_weights, topk_ids, result)
+    return result
+
+
 def fused_moe_gguf(
     x: torch.Tensor,
     w1: torch.Tensor,
@@ -456,6 +587,19 @@ def fused_moe_gguf(
         )
         # TODO(FlamingoPg): maybe we can use moe_sum_reduce here?
         sum_expert_outputs(out)
+    elif (
+        _is_hip
+        and _gfx906_gguf_kernels
+        and x.dtype == torch.float16
+        and activation == "silu"
+        and _hip_moe_use_mmq(qweight_type, x.shape[0])
+        and _hip_moe_use_mmq(qweight_type2, x.shape[0])
+        and not torch.cuda.is_current_stream_capturing()
+        and get_bool_env_var("SGLANG_GFX906_MOE_MMQ_PREFILL", "true")
+    ):
+        return _hip_fused_moe_mmq(
+            x, w1, w2, topk_weights, topk_ids, qweight_type, qweight_type2, activation
+        )
     elif qweight_type2 in MMVQ_QUANT_TYPES and qweight_type in MMVQ_QUANT_TYPES:
         num_tokens, _ = x.shape
         E, N, _ = w1.shape
