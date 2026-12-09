@@ -433,6 +433,12 @@ def dispatch_custom_allreduce(
 
     assert _is_hip
 
+    if _use_gfx906_host_staged(group, device):
+        from .host_staged_all_reduce import HostStagedAllReduce
+
+        logger.info("[AR] Using the gfx906 host-staged all-reduce (no P2P)")
+        return HostStagedAllReduce
+
     enable_register_for_capturing = _enable_register_for_capturing()
 
     if envs.SGLANG_USE_1STAGE_ALLREDUCE.is_set():
@@ -483,6 +489,21 @@ def dispatch_custom_allreduce(
         CustomAllreduce,
         enable_register_for_capturing=enable_register_for_capturing,
     )
+
+
+def _use_gfx906_host_staged(group: ProcessGroup, device: torch.device) -> bool:
+    """gfx906 pairs (MI50/MI60/Radeon Pro VII) have no usable custom all-reduce:
+    sglang's needs sgl_kernel ops and P2P, which PCIe-only or virtualized hosts lack.
+    SGLANG_GFX906_HOST_ALLREDUCE=0 keeps RCCL."""
+    if not get_bool_env_var("SGLANG_GFX906_HOST_ALLREDUCE", default="true"):
+        return False
+    try:
+        if dist.get_world_size(group) != 2:
+            return False
+        arch = torch.cuda.get_device_properties(device).gcnArchName
+    except Exception:
+        return False
+    return arch.split(":")[0] == "gfx906"
 
 
 def _use_custom_all_reduce_v2(group: ProcessGroup, device: torch.device) -> bool:

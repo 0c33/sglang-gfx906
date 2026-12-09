@@ -11,6 +11,10 @@ from sglang.kernels.ops.gemm.gfx906_gemv import hc_mix as gfx906_hc_mix
 from sglang.kernels.ops.gemm.gfx906_gemv import (
     hc_mix_supported as gfx906_hc_mix_supported,
 )
+from sglang.kernels.ops.gemm.hc_mix_gfx906_hip import hc_mix as gfx906_hc_mix_hip
+from sglang.kernels.ops.gemm.hc_mix_gfx906_hip import (
+    supported as gfx906_hc_mix_hip_supported,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_fused_available,
@@ -417,6 +421,22 @@ class GatedResidual(nn.Module):
             mixed_input = hc_mix(hyper_input_normed, *self._mix_flydsl_weights).to(
                 self.params_dtype
             )
+        elif _is_gfx906 and gfx906_hc_mix_hip_supported(
+            hyper_input_normed,
+            self.input_mix_weight_down.weight,
+            self.input_mix_weight_up.weight,
+            self.hc_count,
+            self.hidden_size,
+        ):
+            # Two HIP passes near the HBM floor at 90 W (2x 4 MB of fp16 weight):
+            # ~28 us at 1 row, ~45 us at 3-4 rows, vs ~47 / ~76-108 us in Triton.
+            mixed_input = gfx906_hc_mix_hip(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+                self.hc_count,
+                self.hidden_size,
+            ).to(self.params_dtype)
         elif (
             _is_gfx906
             and hyper_input_normed.shape[0] <= 8
