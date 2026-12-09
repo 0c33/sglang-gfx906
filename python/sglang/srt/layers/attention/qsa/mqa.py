@@ -860,6 +860,104 @@ def qsa_mqa_prefill_relative(
     )
 
 
+@functools.lru_cache(maxsize=1)
+def _triton_decode_enabled() -> bool:
+    import os
+
+    return os.environ.get("SGLANG_QSA_TRITON_DECODE", "1") != "0"
+
+
+def _triton_qsa_decode_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def kernel(
+        q_ptr, k_ptr, pt_ptr, len_ptr, out_ptr,
+        stride_qb, stride_qh, stride_kp, stride_ks, stride_ptb, stride_ob,
+        total, max_len, min_scored, score_scale,
+        PAGE: tl.constexpr, H: tl.constexpr, D: tl.constexpr, BLOCK_N: tl.constexpr,
+    ):
+        b = tl.program_id(0)
+        start = tl.program_id(1) * BLOCK_N
+        n = start + tl.arange(0, BLOCK_N)
+        out_mask = n < max_len
+        length = tl.load(len_ptr + b)
+        if (start >= length) | (length <= min_scored):
+            # past the row's length, or a row fast_topk takes whole: no scores
+            tl.store(out_ptr + b * stride_ob + n, tl.full([BLOCK_N], float("-inf"), tl.float32), mask=out_mask)
+        else:
+            valid = (n < length) & (n < total)
+            page = tl.load(pt_ptr + b * stride_ptb + n // PAGE, mask=valid, other=0)
+            page = tl.maximum(page, 0).to(tl.int64)
+            d = tl.arange(0, D)
+            k = tl.load(
+                k_ptr + page[:, None] * stride_kp + (n % PAGE)[:, None] * stride_ks + d[None, :],
+                mask=valid[:, None], other=0.0,
+            ).to(tl.float32)
+            acc = tl.zeros([BLOCK_N], tl.float32)
+            for h in tl.static_range(H):
+                qh = tl.load(q_ptr + b * stride_qb + h * stride_qh + d).to(tl.float32)
+                acc += tl.maximum(tl.sum(k * qh[None, :], axis=1), 0.0)
+            acc = acc / score_scale
+            tl.store(out_ptr + b * stride_ob + n, tl.where(valid, acc, float("-inf")), mask=out_mask)
+
+    return kernel
+
+
+_TRITON_QSA_DECODE = None
+
+
+def triton_qsa_mqa_decode(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    context_lens: torch.Tensor,
+    max_model_len: int,
+    score_scale: Optional[float] = None,
+    *,
+    min_scored_len: int = 0,
+) -> torch.Tensor:
+    """torch_qsa_mqa_decode's logits, computed only below each row's length:
+    the torch path gathers, converts and scores every page-table slot, which in
+    a captured graph is the whole max-context width.  Rows of at most
+    ``min_scored_len`` keys are left at -inf (fast_topk takes them whole without
+    reading scores, as with the TileLang kernel)."""
+    global _TRITON_QSA_DECODE
+    if _TRITON_QSA_DECODE is None:
+        _TRITON_QSA_DECODE = _triton_qsa_decode_kernel()
+    _validate_decode_inputs(q, k_cache, page_table, context_lens)
+    batch, heads, dim = q.shape
+    page_size = k_cache.shape[1]
+    total = page_table.shape[1] * page_size
+    logits = torch.empty((batch, max_model_len), dtype=torch.float32, device=q.device)
+    if batch == 0 or max_model_len == 0:
+        return logits
+    block_n = 64
+    grid = (batch, (max_model_len + block_n - 1) // block_n)
+    _TRITON_QSA_DECODE[grid](
+        q, k_cache, page_table, context_lens.to(device=q.device, dtype=torch.int32), logits,
+        q.stride(0), q.stride(1), k_cache.stride(0), k_cache.stride(1), page_table.stride(0),
+        logits.stride(0), total, max_model_len, int(min_scored_len),
+        float(score_scale or math.sqrt(dim)),
+        PAGE=page_size, H=heads, D=dim, BLOCK_N=block_n, num_warps=4,
+    )
+    return logits
+
+
+def _triton_decode_ok(q, k_cache, page_table) -> bool:
+    return (
+        q.is_cuda
+        and _triton_decode_enabled()
+        and q.dim() == 3
+        and q.stride(-1) == 1
+        and k_cache.dim() == 4
+        and k_cache.stride(-1) == 1
+        and page_table.shape[0] == q.shape[0]
+        and q.shape[-1] & (q.shape[-1] - 1) == 0
+    )
+
+
 def qsa_mqa_decode(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -889,6 +987,16 @@ def qsa_mqa_decode(
             min_scored_len=min_scored_len,
             rows_per_request=rows_per_request,
             num_query_heads=num_query_heads,
+        )
+    if _triton_decode_ok(q, k_cache, page_table):
+        return triton_qsa_mqa_decode(
+            q,
+            k_cache,
+            page_table,
+            context_lens,
+            max_model_len,
+            score_scale,
+            min_scored_len=min_scored_len,
         )
     return torch_qsa_mqa_decode(
         q, k_cache, page_table, context_lens, max_model_len, score_scale
