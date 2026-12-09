@@ -8,6 +8,7 @@ import logging
 from functools import cache, partial
 from typing import Iterable, Optional, Tuple
 
+import os
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -268,7 +269,13 @@ def candidate_topk(
     # whatever the target has.
     weight = getattr(lm_head, "weight", None)
     quant_method = getattr(lm_head, "quant_method", None)
-    use_quant_head = should_apply_lm_head_quant_method(lm_head, quant_method)
+    use_quant_head = should_apply_lm_head_quant_method(lm_head, quant_method) or (
+        # A GGUF head has no .weight (qweight + qweight_type); the main logits
+        # path also projects it through its quant_method.
+        weight is None
+        and hasattr(lm_head, "qweight")
+        and callable(getattr(quant_method, "apply", None))
+    )
     if not use_quant_head and not is_dense_head_weight(weight):
         raise RuntimeError(
             "DFlash candidate top-k requires a dense FP16/BF16/FP32 target lm_head "
@@ -927,6 +934,11 @@ def _grouped_conv(hidden_states, delta, base, block_size, num_groups, group_size
     return out.flatten(-2)
 
 
+def _dflash_fp16_widen() -> bool:
+    """fp32 residual stream + fp32 output-side convolution for an fp16 draft."""
+    return os.environ.get("SGLANG_DFLASH_FP32_RESIDUAL", "1") != "0"
+
+
 def _is_plain_rmsnorm(norm: RMSNorm) -> bool:
     """Whether ``norm`` computes the plain BF16 add-RMSNorm the fused output convolution implements."""
     return (
@@ -991,20 +1003,35 @@ class DFlashGroupedConv(nn.Module):
                 group_size=self.group_size,
                 taps=self.taps,
             )
+        base = self.base_kernel[side]
+        widen = hidden_states.dtype == torch.float16 and _dflash_fp16_widen()
+        if widen:
+            # fp16 draft of a bf16-trained checkpoint (gfx906): the output side
+            # sums MLP/attention outputs past 65504, so convolve in fp32 and
+            # hand the output side to the fp32 residual add as fp32.
+            hidden_states, delta, base = (
+                hidden_states.float(),
+                delta.float(),
+                base.float(),
+            )
         # Marked here, not inside: by the time the compiled function traces, the dim
         # is symbolic and the group index costs an integer div and mod per element.
         torch._dynamo.mark_static(hidden_states, 1)
         torch._dynamo.mark_static(delta, 1)
         torch._dynamo.mark_static(delta, 2)
-        return _grouped_conv(
+        out = _grouped_conv(
             hidden_states,
             delta,
-            self.base_kernel[side],
+            base,
             self.block_size,
             self.num_groups,
             self.group_size,
             self.taps,
         )
+        if widen and side == 0:
+            # The input side feeds a projection; its input is normalized.
+            out = out.to(torch.float16)
+        return out
 
     def prepare(self, hidden_states: torch.Tensor):
         if self._fused_applies(hidden_states):
@@ -1259,6 +1286,15 @@ class DFlashDraftModel(nn.Module):
             ]
         )
         self.norm = norm_cls(hidden_size, eps=rms_norm_eps)
+        # An fp16 draft (gfx906 has no bf16) of a bf16-trained checkpoint: the
+        # DFlash2 residual stream passes fp16's 65504 by its third layer
+        # (inf -> NaN drafts); keep it in fp32 between the fused add + norms.
+        # The norms take that fp32 input and still emit fp16 for the matmuls.
+        if torch.get_default_dtype() == torch.float16 and _dflash_fp16_widen():
+            for module in self.modules():
+                if isinstance(module, RMSNorm):
+                    module.fp32_residual = True
+                    module.override_orig_dtype = torch.float16
 
         # Project per-token target context features:
         # concat(K * hidden_size) -> hidden_size, where K is the number of target-layer

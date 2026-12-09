@@ -1353,10 +1353,18 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         # A gate-admitted quantized head is capture-safe: the target's own
         # logits path already runs the same kernel under CUDA graphs.
-        head_supported = is_dense_head_weight(
-            getattr(lm_head, "weight", None)
-        ) or should_apply_lm_head_quant_method(
-            lm_head, getattr(lm_head, "quant_method", None)
+        head_supported = (
+            is_dense_head_weight(getattr(lm_head, "weight", None))
+            or should_apply_lm_head_quant_method(
+                lm_head, getattr(lm_head, "quant_method", None)
+            )
+            # GGUF head (qweight, no .weight): the target's logits path runs
+            # its quant_method under graphs too.
+            or (
+                getattr(lm_head, "weight", None) is None
+                and hasattr(lm_head, "qweight")
+                and callable(getattr(getattr(lm_head, "quant_method", None), "apply", None))
+            )
         )
 
         if self.selector is not None:

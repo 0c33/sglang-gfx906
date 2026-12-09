@@ -145,6 +145,30 @@ def topk_softmax(
     topk_ids.copy_(idx.to(topk_ids.dtype))
 
 
+def rotary_embedding(positions, query, key, head_size, cos_sin_cache, is_neox=True):
+    """vLLM's rotary_embedding op (in place on query / key): cos_sin_cache rows
+    are [cos | sin] for the rotary dims, applied to the first rot_dim of every
+    head; fp32 arithmetic, one rounding back to the tensor's dtype."""
+    pos = positions.reshape(-1)
+    tokens = pos.numel()
+    cs = cos_sin_cache.index_select(0, pos.long()).float()
+    rot = cs.shape[-1]
+    cos, sin = cs[:, None, : rot // 2], cs[:, None, rot // 2 :]
+    for x in (query, key):
+        if x is None:
+            continue
+        xs = x.view(tokens, -1, head_size)
+        xr = xs[..., :rot].float()
+        if is_neox:
+            x1, x2 = xr[..., : rot // 2], xr[..., rot // 2 :]
+            out = torch.cat((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1)
+        else:
+            x1, x2 = xr[..., 0::2], xr[..., 1::2]
+            out = torch.stack((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1).flatten(-2)
+        xs[..., :rot].copy_(out)
+    return query, key
+
+
 def _stub(*args, **kwargs):
     raise NotImplementedError(
         "sgl_kernel shim: this CUDA-specific op is not available on gfx906. "
