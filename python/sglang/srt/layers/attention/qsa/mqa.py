@@ -55,13 +55,25 @@ def torch_qsa_mqa_prefill(
     _validate_k(k)
     if q.shape[-1] != k.shape[-1]:
         raise ValueError("QSA query and key head dimensions must match")
-    scores = torch.einsum("mhd,nd->mnh", q.float(), k[:, 0].float())
-    logits = torch.relu(scores).sum(dim=-1) / (score_scale or math.sqrt(q.shape[-1]))
+    # One head at a time, accumulated in place (fp32 throughout). The
+    # [rows, keys, heads] einsum plus its relu copy needed 2 * heads times the
+    # logits buffer that _qsa_prefill_row_chunk_size budgets for: ~640 MB at 32k
+    # context, which exhausted VRAM beside the KV pool and HIP graphs on gfx906
+    # (this is the prefill path wherever TileLang is unavailable, e.g. ROCm).
+    keys_t = k[:, 0].float().t()
+    logits = torch.matmul(q[:, 0].float(), keys_t).relu_()
+    if q.shape[1] > 1:
+        head_scores = torch.empty_like(logits)
+        for head in range(1, q.shape[1]):
+            torch.matmul(q[:, head].float(), keys_t, out=head_scores)
+            logits.add_(head_scores.relu_())
+        del head_scores
+    logits.div_(score_scale or math.sqrt(q.shape[-1]))
     columns = torch.arange(k.shape[0], device=q.device).unsqueeze(0)
-    valid = (columns >= row_starts.to(q.device).reshape(-1, 1)) & (
-        columns < row_ends.to(q.device).reshape(-1, 1)
+    invalid = (columns < row_starts.to(q.device).reshape(-1, 1)) | (
+        columns >= row_ends.to(q.device).reshape(-1, 1)
     )
-    return logits.masked_fill(~valid, -float("inf"))
+    return logits.masked_fill_(invalid, -float("inf"))
 
 
 def _validate_decode_inputs(
@@ -839,6 +851,8 @@ def qsa_mqa_prefill(
         return qsa_mqa_packed(q, k, row_starts, row_ends)
     if q.is_cuda and HAS_TILELANG:
         return tilelang_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
+    if _triton_prefill_ok(q, k):
+        return triton_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
     return torch_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
 
 
@@ -857,6 +871,129 @@ def qsa_mqa_prefill_relative(
         )
     return torch_qsa_mqa_prefill_relative(
         q, k, row_starts, row_ends, width, score_scale
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _triton_prefill_config():
+    """None when disabled (SGLANG_QSA_TRITON_PREFILL=0), else (BM, BN, BK, warps)."""
+    import os
+
+    if os.environ.get("SGLANG_QSA_TRITON_PREFILL", "1") == "0":
+        return None
+    # gfx906 (Radeon Pro VII), 2048 rows x 8192 keys: 3.3 ms, no register spills
+    cfg = os.environ.get("SGLANG_QSA_TRITON_PREFILL_CFG", "64,128,32,4")
+    return tuple(int(v) for v in cfg.split(","))
+
+
+def _triton_qsa_prefill_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def kernel(
+        q_ptr, k_ptr, start_ptr, end_ptr, out_ptr,
+        rows, keys, stride_qm, stride_qh, stride_kn, stride_om, score_scale,
+        H: tl.constexpr, D: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+        IEEE: tl.constexpr,
+    ):
+        pid_n = tl.program_id(0)
+        pid_m = tl.program_id(1)
+        m = pid_m * BM + tl.arange(0, BM)
+        n = pid_n * BN + tl.arange(0, BN)
+        m_mask = m < rows
+        n_mask = n < keys
+        row_start = tl.load(start_ptr + m, mask=m_mask, other=0)
+        row_end = tl.load(end_ptr + m, mask=m_mask, other=0)
+        valid = (n[None, :] >= row_start[:, None]) & (n[None, :] < row_end[:, None])
+        acc = tl.zeros([BM, BN], tl.float32)
+        # tiles outside every row's [start, end) only need -inf
+        if (pid_n * BN < tl.max(row_end)) & (pid_n * BN + BN > tl.min(row_start)):
+            rows64 = m[:, None].to(tl.int64)
+            keys64 = n[None, :].to(tl.int64)
+            for h in range(H):
+                scores = tl.zeros([BM, BN], tl.float32)
+                for d0 in range(0, D, BK):
+                    d = d0 + tl.arange(0, BK)
+                    a = tl.load(
+                        q_ptr + rows64 * stride_qm + h * stride_qh + d[None, :],
+                        mask=m_mask[:, None], other=0.0,
+                    )
+                    b = tl.load(
+                        k_ptr + keys64 * stride_kn + d[:, None], mask=n_mask[None, :], other=0.0
+                    )
+                    if IEEE:
+                        scores = tl.dot(
+                            a.to(tl.float32), b.to(tl.float32), scores, input_precision="ieee"
+                        )
+                    else:
+                        scores = tl.dot(a, b, scores)
+                acc += tl.maximum(scores, 0.0)
+            acc = acc / score_scale
+        tl.store(
+            out_ptr + m[:, None].to(tl.int64) * stride_om + n[None, :],
+            tl.where(valid, acc, float("-inf")),
+            mask=m_mask[:, None] & n_mask[None, :],
+        )
+
+    return kernel
+
+
+_TRITON_QSA_PREFILL = None
+
+
+def triton_qsa_mqa_prefill(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    row_starts: torch.Tensor,
+    row_ends: torch.Tensor,
+    score_scale: Optional[float] = None,
+    *,
+    config=None,
+    ieee: bool = False,
+) -> torch.Tensor:
+    """torch_qsa_mqa_prefill's logits in one kernel that writes only the
+    [rows, keys] fp32 result (sum over heads of relu(q_h . k) / scale, -inf
+    outside each row's [start, end)). Scores accumulate in fp32 from fp16/bf16
+    inputs. For ROCm, where TileLang is unavailable: the torch path is
+    memory-bound and its temporaries grow with context."""
+    global _TRITON_QSA_PREFILL
+    if _TRITON_QSA_PREFILL is None:
+        _TRITON_QSA_PREFILL = _triton_qsa_prefill_kernel()
+    _validate_q(q)
+    _validate_k(k)
+    rows, heads, dim = q.shape
+    keys = k.shape[0]
+    logits = torch.empty((rows, keys), dtype=torch.float32, device=q.device)
+    if rows == 0 or keys == 0:
+        return logits
+    bm, bn, bk, warps = config or _triton_prefill_config()
+    k2 = k[:, 0]
+    _TRITON_QSA_PREFILL[((keys + bn - 1) // bn, (rows + bm - 1) // bm)](
+        q, k2,
+        row_starts.to(device=q.device, dtype=torch.int32).contiguous(),
+        row_ends.to(device=q.device, dtype=torch.int32).contiguous(),
+        logits, rows, keys, q.stride(0), q.stride(1), k2.stride(0), logits.stride(0),
+        float(score_scale or math.sqrt(dim)),
+        H=heads, D=dim, BM=bm, BN=bn, BK=bk, IEEE=ieee, num_warps=warps, num_stages=1,
+    )
+    return logits
+
+
+def _triton_prefill_ok(q, k) -> bool:
+    cfg = _triton_prefill_config()
+    return (
+        cfg is not None
+        and q.is_cuda
+        and q.dim() == 3
+        and k.dim() == 3
+        and k.shape[1] == 1
+        and q.stride(-1) == 1
+        and k.stride(-1) == 1
+        and q.dtype in (torch.float16, torch.bfloat16)
+        and k.dtype == q.dtype
+        and q.shape[-1] == k.shape[-1]
+        and q.shape[-1] % cfg[2] == 0
     )
 
 
@@ -1013,5 +1150,6 @@ __all__ = [
     "tilelang_qsa_mqa_prefill_relative",
     "torch_qsa_mqa_decode",
     "torch_qsa_mqa_prefill",
+    "triton_qsa_mqa_prefill",
     "torch_qsa_mqa_prefill_relative",
 ]
