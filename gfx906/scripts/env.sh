@@ -25,6 +25,10 @@ export SGLANG_GFX906_GGUF_LIB="${SGLANG_GFX906_GGUF_LIB:-$GFX906_REPO/gfx906/ker
 # Most gfx906 boards on consumer/workstation PCIe have no usable P2P; set to 0
 # if yours does.
 export NCCL_P2P_DISABLE="${NCCL_P2P_DISABLE:-1}"
+# RCCL defaults to 64 point-to-point channels per peer, which costs ~2.4 GB of VRAM
+# per GPU across SGLang's TP communicators for send/recv that TP=2 never uses
+# (measured: 3.16 GB -> 0.75 GB used before weight load). 4 leaves it to the KV cache.
+export NCCL_MAX_P2P_NCHANNELS="${NCCL_MAX_P2P_NCHANNELS:-4}"
 
 export PYTHONPATH="$GFX906_REPO/python${PYTHONPATH:+:$PYTHONPATH}"
 export SGLANG_USE_AITER=0
