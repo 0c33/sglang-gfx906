@@ -17,6 +17,10 @@ from sglang.kernels.ops.gemm.hc_mix_gfx906_hip import (
 )
 from sglang.kernels.ops.gemm.hc_mix_gfx906_hip import hc_mix_q8 as gfx906_hc_mix_q8
 from sglang.kernels.ops.gemm.hc_mix_gfx906_hip import q8_dequant as gfx906_hc_q8_dequant
+from sglang.kernels.ops.gemm.hc_mix_prefill_gfx906 import (
+    hc_mix_prefill,
+    hc_mix_prefill_supported,
+)
 from sglang.kernels.ops.gemm.hc_mix_gfx906_hip import q8_split as gfx906_hc_q8_split
 from sglang.kernels.ops.gemm.hc_mix_gfx906_hip import (
     q8_supported as gfx906_hc_mix_q8_supported,
@@ -341,6 +345,8 @@ class GatedResidual(nn.Module):
         up = gfx906_hc_q8_dequant(uq, ud, self.params_dtype)
         if fused_hc_mix_supported(x, down, up):
             return fused_hc_mix(x, down, up, hc, hs).to(self.params_dtype)
+        if hc_mix_prefill_supported(x, down, up, hc, hs):
+            return hc_mix_prefill(x, down, up, hc, hs).to(self.params_dtype)
         return self._mix_compute(x, down, up, hc, hs).to(self.params_dtype)
 
     def _flydsl_mix_ok(self) -> bool:
