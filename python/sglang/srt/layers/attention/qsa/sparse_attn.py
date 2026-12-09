@@ -493,6 +493,218 @@ def sparse_gqa_packed_decode_triton(q, k, v, indices, cu_q, cu_k, kv_lens, scale
 
 
 @triton.jit
+def _sparse_gqa_packed_decode_split(
+    q,
+    k,
+    v,
+    part_acc,
+    part_m,
+    part_l,
+    cu_q,
+    cu_k,
+    kv_lens,
+    scale,
+    sq_m,
+    sq_h,
+    sk_n,
+    sk_h,
+    sv_n,
+    sv_h,
+    NUM_KV_HEADS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    SPLIT_LEN: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+):
+    """One split of one packed decode row: tokens [split * SPLIT_LEN, +SPLIT_LEN)
+    of the row's ``kv_lens[b]`` contiguous packed K/V rows starting at ``cu_k[b]``.
+    Writes the unnormalized accumulator and its running max / sum."""
+    split = tl.program_id(0)
+    batch_group = tl.program_id(1)
+    group = batch_group % NUM_KV_HEADS
+    batch = batch_group // NUM_KV_HEADS
+    query = tl.load(cu_q + batch).to(tl.int64)
+    k_start = tl.load(cu_k + batch).to(tl.int64)
+    n = tl.load(kv_lens + batch)
+    lo = split * SPLIT_LEN
+    hi = tl.minimum(lo + SPLIT_LEN, n)
+    offs_h = tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, HEAD_DIM)
+    offs_n = tl.arange(0, BLOCK_N)
+    q_values = tl.load(
+        q + query * sq_m + (group * GROUP_SIZE + offs_h[:, None]) * sq_h + offs_d[None, :],
+        mask=(offs_h < GROUP_SIZE)[:, None],
+        other=0.0,
+    )
+    q_values = (q_values * scale * 1.4426950408).to(q_values.dtype)
+    k_base = k + k_start * sk_n + group * sk_h
+    v_base = v + k_start * sv_n + group * sv_h
+    max_value = tl.full([BLOCK_M], -float("inf"), tl.float32)
+    normalizer = tl.zeros([BLOCK_M], tl.float32)
+    accumulator = tl.zeros([BLOCK_M, HEAD_DIM], tl.float32)
+    for start in range(lo, hi, BLOCK_N):
+        current = start + offs_n
+        valid = current < hi
+        rows = current.to(tl.int64)
+        keys = tl.load(
+            k_base + rows[None, :] * sk_n + offs_d[:, None], mask=valid[None, :], other=0.0
+        ).to(q_values.dtype)
+        values = tl.load(
+            v_base + rows[:, None] * sv_n + offs_d[None, :], mask=valid[:, None], other=0.0
+        ).to(q_values.dtype)
+        scores = tl.where(valid[None, :], tl.dot(q_values, keys), -float("inf"))
+        next_max = tl.maximum(max_value, tl.max(scores, 1))
+        alpha = tl.math.exp2(max_value - next_max)
+        probabilities = tl.math.exp2(scores - next_max[:, None])
+        accumulator = tl.dot(
+            probabilities.to(values.dtype), values, accumulator * alpha[:, None]
+        )
+        normalizer = normalizer * alpha + tl.sum(probabilities, 1)
+        max_value = next_max
+    base = (batch_group * NUM_SPLITS + split) * BLOCK_M
+    tl.store(part_m + base + offs_h, max_value)
+    tl.store(part_l + base + offs_h, normalizer)
+    tl.store(part_acc + (base + offs_h[:, None]) * HEAD_DIM + offs_d[None, :], accumulator)
+
+
+@triton.jit
+def _sparse_gqa_split_combine(
+    part_acc,
+    part_m,
+    part_l,
+    out,
+    cu_q,
+    so_m,
+    so_h,
+    NUM_KV_HEADS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+):
+    batch_group = tl.program_id(0)
+    group = batch_group % NUM_KV_HEADS
+    batch = batch_group // NUM_KV_HEADS
+    query = tl.load(cu_q + batch).to(tl.int64)
+    offs_h = tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, HEAD_DIM)
+    first = batch_group * NUM_SPLITS * BLOCK_M
+    max_value = tl.full([BLOCK_M], -float("inf"), tl.float32)
+    for split in range(NUM_SPLITS):
+        max_value = tl.maximum(
+            max_value, tl.load(part_m + first + split * BLOCK_M + offs_h)
+        )
+    normalizer = tl.zeros([BLOCK_M], tl.float32)
+    output = tl.zeros([BLOCK_M, HEAD_DIM], tl.float32)
+    for split in range(NUM_SPLITS):
+        base = first + split * BLOCK_M
+        split_max = tl.load(part_m + base + offs_h)
+        # An empty split (max -inf) weighs nothing; guard -inf - -inf.
+        weight = tl.where(
+            split_max == -float("inf"), 0.0, tl.math.exp2(split_max - max_value)
+        )
+        normalizer += weight * tl.load(part_l + base + offs_h)
+        output += weight[:, None] * tl.load(
+            part_acc + (base + offs_h[:, None]) * HEAD_DIM + offs_d[None, :]
+        )
+    output = output / normalizer[:, None]
+    tl.store(
+        out + query * so_m + (group * GROUP_SIZE + offs_h[:, None]) * so_h + offs_d[None, :],
+        output,
+        mask=(offs_h < GROUP_SIZE)[:, None],
+    )
+
+
+def _split_decode_config(entries: int, topk: int):
+    """(num_splits, block_n, warps): enough programs to fill the GPU, since a
+    decode step has only a few rows (speculative verify: 3)."""
+    import os
+
+    block_n = int(os.environ.get("SGLANG_QSA_SPLIT_BLOCK_N", "32"))
+    warps = int(os.environ.get("SGLANG_QSA_SPLIT_WARPS", "4"))
+    splits = int(os.environ.get("SGLANG_QSA_SPLIT_NUM", "0"))
+    if splits <= 0:
+        # gfx906 sweep (3 rows x 2048 tokens): 8-64 splits within ~15%; 32 at
+        # block_n 32 / 4 warps is 5.7x the unsplit kernel. Fewer for big batches.
+        splits = min(32, triton.next_power_of_2(max(1, triton.cdiv(96, max(entries, 1)))))
+    splits = max(1, min(splits, triton.cdiv(topk, block_n)))
+    return splits, block_n, warps
+
+
+def sparse_gqa_packed_decode_split_triton(q, k, v, cu_q, cu_k, kv_lens, scale, topk):
+    """Split-K form of ``sparse_gqa_packed_decode_triton`` (flash decoding).
+
+    Entry ``b`` attends to packed K/V rows ``cu_k[b] .. cu_k[b] + kv_lens[b]``
+    (``kv_lens[b] <= topk``) with query row ``cu_q[b]``. The unsplit kernel runs
+    one program per (row, KV head) through all ``topk`` tokens, which leaves a
+    3-row verify step latency-bound (12 ms per step at 13k context on gfx906).
+    Graph-capturable: shapes depend only on the batch and ``topk``.
+    """
+    k, v = k.contiguous(), v.contiguous()
+    assert q.stride(2) == 1
+    total_q, num_q_heads, head_dim = q.shape
+    num_kv_heads = k.shape[1]
+    group_size = num_q_heads // num_kv_heads
+    block_m = max(16, triton.next_power_of_2(group_size))
+    entries = cu_q.shape[0] - 1
+    splits, block_n, warps = _split_decode_config(entries, topk)
+    split_len = triton.cdiv(triton.cdiv(topk, splits), block_n) * block_n
+    splits = triton.cdiv(topk, split_len)
+    out = torch.empty_like(q)
+    if entries == 0:
+        return out
+    rows = entries * num_kv_heads * splits * block_m
+    part_acc = torch.empty((rows, head_dim), dtype=torch.float32, device=q.device)
+    part_m = torch.empty((rows,), dtype=torch.float32, device=q.device)
+    part_l = torch.empty((rows,), dtype=torch.float32, device=q.device)
+    _sparse_gqa_packed_decode_split[(splits, entries * num_kv_heads)](
+        q,
+        k,
+        v,
+        part_acc,
+        part_m,
+        part_l,
+        cu_q,
+        cu_k,
+        kv_lens,
+        scale,
+        q.stride(0),
+        q.stride(1),
+        k.stride(0),
+        k.stride(1),
+        v.stride(0),
+        v.stride(1),
+        NUM_KV_HEADS=num_kv_heads,
+        GROUP_SIZE=group_size,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        HEAD_DIM=head_dim,
+        SPLIT_LEN=split_len,
+        NUM_SPLITS=splits,
+        num_warps=warps,
+        num_stages=1,
+    )
+    _sparse_gqa_split_combine[(entries * num_kv_heads,)](
+        part_acc,
+        part_m,
+        part_l,
+        out,
+        cu_q,
+        out.stride(0),
+        out.stride(1),
+        NUM_KV_HEADS=num_kv_heads,
+        GROUP_SIZE=group_size,
+        BLOCK_M=block_m,
+        HEAD_DIM=head_dim,
+        NUM_SPLITS=splits,
+        num_warps=4,
+    )
+    return out
+
+
+@triton.jit
 def _resolve_prefill_slots(
     indices,
     slots,
@@ -807,6 +1019,7 @@ __all__ = [
     "qwen_sparse_kv_extraction_compact_triton",
     "sparse_gqa_fwd_interface_triton",
     "sparse_gqa_fwd_interface_triton_ck",
+    "sparse_gqa_packed_decode_split_triton",
     "sparse_gqa_packed_decode_triton",
     "sparse_gqa_paged_prefill_triton",
 ]

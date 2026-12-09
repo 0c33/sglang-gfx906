@@ -13,6 +13,7 @@ from functools import lru_cache
 from typing import Dict, List, Optional, Tuple
 
 import msgspec
+import os
 import torch
 import torch.nn.functional as F
 
@@ -43,6 +44,7 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
     sparse_gqa_fwd_interface_triton,
     sparse_gqa_fwd_interface_triton_ck,
     sparse_gqa_packed_decode_triton,
+    sparse_gqa_packed_decode_split_triton,
     sparse_gqa_paged_prefill_triton,
 )
 from sglang.srt.layers.attention.qsa.tp_shard import QSAPrefillTPLayout, qsa_all_to_all
@@ -2352,6 +2354,20 @@ class QwenSparseAttnBackend(AttentionBackend):
             batch,
             topk,
         )
+        if is_hip() and os.environ.get("SGLANG_QSA_SPLIT_DECODE", "1") != "0":
+            # Split-K over the selected tokens: the unsplit kernel runs one
+            # program per (row, KV head), latency-bound at a few decode rows.
+            output = sparse_gqa_packed_decode_split_triton(
+                q.contiguous(),
+                packed_k,
+                packed_v,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                valid_counts,
+                layer.scaling,
+                topk,
+            )
+            return output.reshape(q.shape[0], -1)
         if is_hip():
             relative_indices = torch.arange(
                 topk, dtype=torch.int32, device=q.device
