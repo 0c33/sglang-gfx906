@@ -18,6 +18,13 @@ if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 MAX_ROWS = 8
+# 9-16 rows (speculative verify with 3-5 requests): one launch while the x rows
+# still fit in registers, else two launches of at most 8 rows each (the weight is
+# read twice; still 4-6x faster than the GGUF-layout copy plus MMQ it replaces).
+# Rows are independent, so every path gives the same result per row.
+ROWS_MAX = 16
+_ONE_LAUNCH_ROWS = 12
+_ONE_LAUNCH_MAX_K = 2048
 PASSES = 4
 _BLOCK = 32
 _BLOCK_BYTES = 34
@@ -60,10 +67,11 @@ def _module(k: int, m: int, passes: int) -> Module:
 
 
 def supported(x: torch.Tensor, k: int) -> bool:
+    """gemv_rows applies (1 to ROWS_MAX rows); gemv itself takes up to MAX_ROWS."""
     return (
         x.is_cuda
         and x.dim() == 2
-        and 0 < x.shape[0] <= MAX_ROWS
+        and 0 < x.shape[0] <= ROWS_MAX
         and x.dtype == torch.float16
         and x.shape[1] == k
         and x.is_contiguous()
@@ -72,8 +80,21 @@ def supported(x: torch.Tensor, k: int) -> bool:
 
 
 def gemv(x: torch.Tensor, w: torch.Tensor, k: int, passes: int = PASSES) -> torch.Tensor:
-    """x [M <= 8, K] fp16 @ split-Q8_0 w [N, >= K + K/16].T -> [M, N] fp16."""
+    """x [M, K] fp16 @ split-Q8_0 w [N, >= K + K/16].T -> [M, N] fp16, one launch
+    (M <= MAX_ROWS, or up to _ONE_LAUNCH_ROWS for K <= _ONE_LAUNCH_MAX_K)."""
     m = x.shape[0]
     y = torch.empty((m, w.shape[0]), dtype=x.dtype, device=x.device)
     _module(k, m, passes).gemv(x, w, y)
+    return y
+
+
+def gemv_rows(x: torch.Tensor, w: torch.Tensor, k: int) -> torch.Tensor:
+    """gemv for 1 to ROWS_MAX rows (see ROWS_MAX)."""
+    m = x.shape[0]
+    if m <= MAX_ROWS or (m <= _ONE_LAUNCH_ROWS and k <= _ONE_LAUNCH_MAX_K):
+        return gemv(x, w, k)
+    h = (m + 1) // 2
+    y = torch.empty((m, w.shape[0]), dtype=x.dtype, device=x.device)
+    _module(k, h, PASSES).gemv(x[:h], w, y[:h])
+    _module(k, m - h, PASSES).gemv(x[h:], w, y[h:])
     return y

@@ -123,11 +123,16 @@ def _q8_module(
     )
 
 
+# hc_mix_q8 takes 9-16 rows as two launches of at most MAX_ROWS (rows are
+# independent: same result per row; the Q8 weights are only 2 x 2 MB).
+Q8_ROWS_MAX = 16
+
+
 def q8_supported(x: torch.Tensor, hc: int, hs: int, lowrank: int) -> bool:
     return (
         x.is_cuda
         and x.dim() == 2
-        and 0 < x.shape[0] <= MAX_ROWS
+        and 0 < x.shape[0] <= Q8_ROWS_MAX
         and x.dtype == torch.float16
         and x.is_contiguous()
         and x.shape[1] == hc * hs
@@ -151,6 +156,14 @@ def hc_mix_q8(
     up_j: int = Q8_UP_J,
 ) -> torch.Tensor:
     m = x.shape[0]
+    if m > MAX_ROWS:
+        h = (m + 1) // 2
+        return torch.cat(
+            (
+                hc_mix_q8(x[:h], down_q, down_d, up_q, up_d, hc, hs, down_rows, up_j),
+                hc_mix_q8(x[h:], down_q, down_d, up_q, up_d, hc, hs, down_rows, up_j),
+            )
+        )
     lowrank = down_q.shape[0]
     t = torch.empty((m, lowrank), dtype=x.dtype, device=x.device)
     out = torch.empty((m, hs), dtype=x.dtype, device=x.device)

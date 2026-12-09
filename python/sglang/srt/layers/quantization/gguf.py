@@ -236,10 +236,11 @@ def fused_mul_mat_gguf(
 ) -> torch.Tensor:
     if qweight_type in IMATRIX_QUANT_TYPES:
         mmvq_safe = 8 if qweight.shape[0] > 5120 else 16
-    elif qweight.shape[0] > 5120:
-        # gfx906's MMQ is slow for a few rows (speculative verify: 2-4 tokens),
-        # and its MMVQ kernels take up to 16 rows for Q4/Q6_K and 8 for the
-        # other types (same caps as ttdxq/gfx906-vllm for this kernel library).
+    elif qweight.shape[0] > 5120 or (_is_hip and qweight_type in MMQ_QUANT_TYPES):
+        # gfx906's MMQ is slow for a few rows (speculative verify: 3 tokens per
+        # request), and its MMVQ kernels take up to 16 rows for Q4/Q6_K and 8 for
+        # the other types (same caps as ttdxq/gfx906-vllm for this kernel library),
+        # at any matrix size.
         if _is_hip and qweight_type in MMQ_QUANT_TYPES:
             mmvq_safe = (
                 16
@@ -358,10 +359,10 @@ def _q8_split_mul_mat(x: torch.Tensor, w: torch.Tensor, k: int) -> torch.Tensor:
 
     if x.shape[0] == 0:
         return torch.empty(0, w.shape[0], dtype=x.dtype, device=x.device)
-    if x.dim() == 2 and x.shape[0] <= q8_0_gfx906.MAX_ROWS:
+    if x.dim() == 2 and x.shape[0] <= q8_0_gfx906.ROWS_MAX:
         x = x.contiguous()
         if q8_0_gfx906.supported(x, k):
-            return q8_0_gfx906.gemv(x, w, k)
+            return q8_0_gfx906.gemv_rows(x, w, k)
     # Prefill: back to the GGUF block layout for the MMQ kernel (one copy per call).
     return fused_mul_mat_gguf(x, q8_0_gfx906.to_gguf(w, k), int(WeightType.Q8_0))
 
