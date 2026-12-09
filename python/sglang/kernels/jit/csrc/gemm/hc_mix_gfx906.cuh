@@ -175,6 +175,199 @@ __global__ __launch_bounds__(kThreads) void up_kernel(
   }
 }
 
+
+// ---------------------------------------------------------------------------
+// Q8_0 weights in the split layout: int8 values [rows, cols] plus one fp16
+// scale per 32 values [rows, cols / 32] (the GGUF block bytes, reordered).
+// int8 -> fp16 is exact, v_dot2_f32_f16 forms exact products and adds in fp32,
+// and each 16-value partial is scaled once in fp32, so this is closer to the
+// real-valued weights than the fp16 copy (which rounds d * q to fp16).
+// ---------------------------------------------------------------------------
+
+typedef _Float16 h2_t __attribute__((ext_vector_type(2)));
+
+__device__ __forceinline__ void i8x4_to_h2x2(uint32_t word, h2_t& lo, h2_t& hi) {
+  const uint32_t u = word ^ 0x80808080u;
+  const uint32_t a = __builtin_amdgcn_perm(0x64646464u, u, 0x04010400u);
+  const uint32_t b = __builtin_amdgcn_perm(0x64646464u, u, 0x04030402u);
+  const h2_t bias = {static_cast<_Float16>(1152.0f), static_cast<_Float16>(1152.0f)};
+  lo = __builtin_bit_cast(h2_t, a) - bias;
+  hi = __builtin_bit_cast(h2_t, b) - bias;
+}
+
+__device__ __forceinline__ void unpack_q16(const uint4& v, h2_t (&q)[8]) {
+  i8x4_to_h2x2(v.x, q[0], q[1]);
+  i8x4_to_h2x2(v.y, q[2], q[3]);
+  i8x4_to_h2x2(v.z, q[4], q[5]);
+  i8x4_to_h2x2(v.w, q[6], q[7]);
+}
+
+__device__ __forceinline__ void load_h16(const __half* p, h2_t (&h)[8]) {
+  const uint4 a = reinterpret_cast<const uint4*>(p)[0];
+  const uint4 b = reinterpret_cast<const uint4*>(p)[1];
+  const h2_t* ha = reinterpret_cast<const h2_t*>(&a);
+  const h2_t* hb = reinterpret_cast<const h2_t*>(&b);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    h[i] = ha[i];
+    h[4 + i] = hb[i];
+  }
+}
+
+__device__ __forceinline__ float dot16(const h2_t (&a)[8], const h2_t (&b)[8]) {
+  float s = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) s = __builtin_amdgcn_fdot2(a[i], b[i], s, false);
+  return s;
+}
+
+template <int kCtrl>
+__device__ __forceinline__ float dpp(float v) {
+  return __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), kCtrl, 0xF, 0xF, true));
+}
+
+// Sum over each 16-lane DPP row, left in every lane of the row.
+__device__ __forceinline__ float row16_sum(float v) {
+  v += dpp<0xB1>(v);
+  v += dpp<0x4E>(v);
+  v += dpp<0x141>(v);
+  v += dpp<0x140>(v);
+  return v;
+}
+
+__device__ __forceinline__ float lane_f(float v, int lane) {
+  return __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), lane));
+}
+
+template <int kHc, int kHidden, int kLowRank, int kRows, int kMaxM>
+__global__ __launch_bounds__(kThreads) void down_q8_kernel(
+    const __half* __restrict__ x,
+    const int8_t* __restrict__ wq,
+    const _Float16* __restrict__ wd,
+    __half* __restrict__ t,
+    int M) {
+  constexpr int K = kHc * kHidden;
+  constexpr int kVecs = K / 16 / kThreads;
+  static_assert(K % (16 * kThreads) == 0, "HC * H must be a multiple of 4096");
+  static_assert(kLowRank % kRows == 0, "LOWRANK must be a multiple of the rows per CTA");
+
+  const int tid = threadIdx.x;
+  const int l0 = blockIdx.x * kRows;
+
+  uint4 qv[kRows][kVecs];
+  _Float16 dv[kRows][kVecs];
+#pragma unroll
+  for (int r = 0; r < kRows; ++r) {
+    const int64_t row = l0 + r;
+#pragma unroll
+    for (int i = 0; i < kVecs; ++i) {
+      const int v = tid + i * kThreads;
+      qv[r][i] = reinterpret_cast<const uint4*>(wq + row * K)[v];
+      dv[r][i] = wd[row * (K / 32) + (v >> 1)];
+    }
+  }
+
+  h2_t qh[kRows][kVecs][8];
+#pragma unroll
+  for (int r = 0; r < kRows; ++r)
+#pragma unroll
+    for (int i = 0; i < kVecs; ++i) unpack_q16(qv[r][i], qh[r][i]);
+
+  float acc[kMaxM][kRows];
+#pragma unroll
+  for (int m = 0; m < kMaxM; ++m)
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) acc[m][r] = 0.0f;
+
+#pragma unroll
+  for (int m = 0; m < kMaxM; ++m) {
+    if (m < M) {
+#pragma unroll
+      for (int i = 0; i < kVecs; ++i) {
+        h2_t xh[8];
+        load_h16(x + static_cast<int64_t>(m) * K + 16 * (tid + i * kThreads), xh);
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) acc[m][r] += dot16(qh[r][i], xh) * static_cast<float>(dv[r][i]);
+      }
+    }
+  }
+
+  __shared__ float red[kWaves][kMaxM * kRows];
+  const int wave = tid / kWave;
+  const int lane = tid % kWave;
+#pragma unroll
+  for (int m = 0; m < kMaxM; ++m) {
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+      const float v = row16_sum(acc[m][r]);
+      const float s = (lane_f(v, 0) + lane_f(v, 16)) + (lane_f(v, 32) + lane_f(v, 48));
+      if (lane == 0) red[wave][m * kRows + r] = s;
+    }
+  }
+  __syncthreads();
+  if (tid < kMaxM * kRows) {
+    const int m = tid / kRows;
+    const int r = tid % kRows;
+    if (m < M) {
+      float a = 0.0f;
+#pragma unroll
+      for (int v = 0; v < kWaves; ++v) a += red[v][tid];
+      a *= 1.0f / kHc;
+      t[static_cast<int64_t>(m) * kLowRank + l0 + r] = __float2half(a / (1.0f + expf(-a)));
+    }
+  }
+}
+
+// One wave per kJPerWave output columns j: the 4 weight rows g * H + j (g < HC)
+// sit in the wave's four 16-lane DPP rows, 16 B of int8 per lane.
+template <int kHc, int kHidden, int kLowRank, int kJPerWave, int kMaxM>
+__global__ __launch_bounds__(kThreads) void up_q8_kernel(
+    const __half* __restrict__ x,
+    const __half* __restrict__ t,
+    const int8_t* __restrict__ wq,
+    const _Float16* __restrict__ wd,
+    __half* __restrict__ out,
+    int M) {
+  constexpr int K = kHc * kHidden;
+  static_assert(kLowRank == 256 && kHc == 4, "Q8 up pass: LOWRANK 256 (16 lanes x 16 B) and HC 4");
+  static_assert(kHidden % (kWaves * kJPerWave) == 0, "H must split over the CTA");
+
+  const int tid = threadIdx.x;
+  const int wave = tid / kWave;
+  const int lane = tid % kWave;
+  const int g = lane / 16;
+  const int sub = lane % 16;
+  const int j0 = (blockIdx.x * kWaves + wave) * kJPerWave;
+
+  uint4 qv[kJPerWave];
+  _Float16 dv[kJPerWave];
+#pragma unroll
+  for (int jj = 0; jj < kJPerWave; ++jj) {
+    const int64_t row = static_cast<int64_t>(g) * kHidden + j0 + jj;
+    qv[jj] = reinterpret_cast<const uint4*>(wq + row * kLowRank)[sub];
+    dv[jj] = wd[row * (kLowRank / 32) + (sub >> 1)];
+  }
+  h2_t qh[kJPerWave][8];
+#pragma unroll
+  for (int jj = 0; jj < kJPerWave; ++jj) unpack_q16(qv[jj], qh[jj]);
+
+#pragma unroll
+  for (int m = 0; m < kMaxM; ++m) {
+    if (m < M) {
+      h2_t th[8];
+      load_h16(t + static_cast<int64_t>(m) * kLowRank + 16 * sub, th);
+      const __half* xm = x + static_cast<int64_t>(m) * K + static_cast<int64_t>(g) * kHidden + j0;
+#pragma unroll
+      for (int jj = 0; jj < kJPerWave; ++jj) {
+        const float d = row16_sum(dot16(qh[jj], th) * static_cast<float>(dv[jj]));
+        const float v = __half2float(xm[jj]) / (1.0f + expf(-d));
+        const float s = (lane_f(v, 0) + lane_f(v, 16)) + (lane_f(v, 32) + lane_f(v, 48));
+        if (lane == 0) out[static_cast<int64_t>(m) * kHidden + j0 + jj] = __float2half(s * (1.0f / kHc));
+      }
+    }
+  }
+}
+
 }  // namespace hc_mix_gfx906
 
 template <int64_t kHc, int64_t kHidden, int64_t kLowRank, int64_t kDownRows, int64_t kUpJ, int64_t kMaxM>
@@ -216,6 +409,63 @@ struct HcMixGfx906Kernel {
     LaunchKernel(kHidden / (hc_mix_gfx906::kWaves * kUpJ), hc_mix_gfx906::kThreads, device.unwrap())(
         up, xp, static_cast<const __half*>(tp), static_cast<const __half*>(w_up.data_ptr()),
         static_cast<__half*>(out.data_ptr()), m);
+  }
+};
+
+template <int64_t kHc, int64_t kHidden, int64_t kLowRank, int64_t kDownRows, int64_t kUpJ, int64_t kMaxM>
+struct HcMixQ8Gfx906Kernel {
+  static constexpr auto down =
+      hc_mix_gfx906::down_q8_kernel<int(kHc), int(kHidden), int(kLowRank), int(kDownRows), int(kMaxM)>;
+  static constexpr auto up =
+      hc_mix_gfx906::up_q8_kernel<int(kHc), int(kHidden), int(kLowRank), int(kUpJ), int(kMaxM)>;
+
+  /**
+   * \param x      [M, HC * H] fp16, normalized hyper input
+   * \param down_q [LOWRANK, HC * H] int8,  down_d [LOWRANK, HC * H / 32] fp16
+   * \param up_q   [HC * H, LOWRANK] int8,  up_d   [HC * H, LOWRANK / 32] fp16
+   * \param t      [M, LOWRANK] fp16 scratch
+   * \param out    [M, H] fp16
+   */
+  static void
+  run(const tvm::ffi::TensorView x,
+      const tvm::ffi::TensorView down_q,
+      const tvm::ffi::TensorView down_d,
+      const tvm::ffi::TensorView up_q,
+      const tvm::ffi::TensorView up_d,
+      const tvm::ffi::TensorView t,
+      const tvm::ffi::TensorView out) {
+    using namespace host;
+    constexpr int64_t K = kHc * kHidden;
+    auto M = SymbolicSize{"num_tokens"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLGPU>();
+    TensorMatcher({M, K}).with_dtype<fp16_t>().with_device(device).verify(x);
+    TensorMatcher({kLowRank, K}).with_dtype<int8_t>().with_device(device).verify(down_q);
+    TensorMatcher({kLowRank, K / 32}).with_dtype<fp16_t>().with_device(device).verify(down_d);
+    TensorMatcher({K, kLowRank}).with_dtype<int8_t>().with_device(device).verify(up_q);
+    TensorMatcher({K, kLowRank / 32}).with_dtype<fp16_t>().with_device(device).verify(up_d);
+    TensorMatcher({M, kLowRank}).with_dtype<fp16_t>().with_device(device).verify(t);
+    TensorMatcher({M, kHidden}).with_dtype<fp16_t>().with_device(device).verify(out);
+    const auto m = static_cast<int>(M.unwrap());
+    RuntimeCheck(m > 0 && m <= kMaxM, "hc_mix_q8_gfx906: rows ", m, " outside 1..", kMaxM);
+
+    const auto* xp = static_cast<const __half*>(x.data_ptr());
+    auto* tp = static_cast<__half*>(t.data_ptr());
+    LaunchKernel(kLowRank / kDownRows, hc_mix_gfx906::kThreads, device.unwrap())(
+        down,
+        xp,
+        static_cast<const int8_t*>(down_q.data_ptr()),
+        static_cast<const _Float16*>(down_d.data_ptr()),
+        tp,
+        m);
+    LaunchKernel(kHidden / (hc_mix_gfx906::kWaves * kUpJ), hc_mix_gfx906::kThreads, device.unwrap())(
+        up,
+        xp,
+        static_cast<const __half*>(tp),
+        static_cast<const int8_t*>(up_q.data_ptr()),
+        static_cast<const _Float16*>(up_d.data_ptr()),
+        static_cast<__half*>(out.data_ptr()),
+        m);
   }
 };
 

@@ -15,6 +15,12 @@ from sglang.kernels.ops.gemm.hc_mix_gfx906_hip import hc_mix as gfx906_hc_mix_hi
 from sglang.kernels.ops.gemm.hc_mix_gfx906_hip import (
     supported as gfx906_hc_mix_hip_supported,
 )
+from sglang.kernels.ops.gemm.hc_mix_gfx906_hip import hc_mix_q8 as gfx906_hc_mix_q8
+from sglang.kernels.ops.gemm.hc_mix_gfx906_hip import q8_dequant as gfx906_hc_q8_dequant
+from sglang.kernels.ops.gemm.hc_mix_gfx906_hip import q8_split as gfx906_hc_q8_split
+from sglang.kernels.ops.gemm.hc_mix_gfx906_hip import (
+    q8_supported as gfx906_hc_mix_q8_supported,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_fused_available,
@@ -183,6 +189,10 @@ class GatedResidual(nn.Module):
                 and lowrank % 8 == 0
             )
             self._mix_up_weight_padded = None
+            # gfx906: GGUF Q8_0 down / up weights kept as (int8, fp16 scales)
+            # instead of fp16 copies; see load_q8_mix_weight.
+            self._mix_q8 = None
+            self._mix_q8_parts = {}
             # Resolved on the first mix(), once the weights are final.
             self._mix_flydsl_ok = None
             self._mix_flydsl_weights = None
@@ -289,6 +299,50 @@ class GatedResidual(nn.Module):
             _combine_compute, disable=_is_npu or _is_gfx906
         )
 
+    def load_q8_mix_weight(self, which: str, raw: torch.Tensor) -> bool:
+        """gfx906: keep the GGUF Q8_0 rows of the mix ``which`` ("down" / "up")
+        weight, already loaded as fp16, for the Q8 HIP mix. Once both are in, the
+        fp16 copies are released (prefill dequantizes the same values on the fly).
+        Returns False, keeping the fp16 weights, where the Q8 kernel does not apply."""
+        lin = self.input_mix_weight_down if which == "down" else self.input_mix_weight_up
+        lowrank = self.input_mix_weight_down.weight.shape[0]
+        if not (
+            _is_gfx906
+            and self.params_dtype == torch.float16
+            and lowrank == 256
+            and self.hc_count == 4
+            and (self.hc_count * self.hidden_size) % 4096 == 0
+            and self.hidden_size % 8 == 0
+        ):
+            return False
+        device = lin.weight.device
+        q, d = gfx906_hc_q8_split(raw.to(device), lin.weight.shape[0])
+        if tuple(q.shape) != tuple(lin.weight.shape):
+            return False
+        self._mix_q8_parts[which] = (q, d)
+        if len(self._mix_q8_parts) == 2:
+            down, up = self._mix_q8_parts["down"], self._mix_q8_parts["up"]
+            self._mix_q8 = (*down, *up)
+            self._mix_q8_parts = {}
+            for l in (self.input_mix_weight_down, self.input_mix_weight_up):
+                l.weight.data = torch.empty(
+                    (0, l.weight.shape[1]), dtype=l.weight.dtype, device=device
+                )
+        return True
+
+    def _mix_q8_forward(self, x: torch.Tensor) -> torch.Tensor:
+        dq, dd, uq, ud = self._mix_q8
+        hc, hs = self.hc_count, self.hidden_size
+        if gfx906_hc_mix_q8_supported(x, hc, hs, dq.shape[0]):
+            return gfx906_hc_mix_q8(x, dq, dd, uq, ud, hc, hs).to(self.params_dtype)
+        # Prefill: the exact fp16 weights the GGUF dequantizer produces, through
+        # the paths the fp16 copies took (fused kernel to 16 rows, then GEMMs).
+        down = gfx906_hc_q8_dequant(dq, dd, self.params_dtype)
+        up = gfx906_hc_q8_dequant(uq, ud, self.params_dtype)
+        if fused_hc_mix_supported(x, down, up):
+            return fused_hc_mix(x, down, up, hc, hs).to(self.params_dtype)
+        return self._mix_compute(x, down, up, hc, hs).to(self.params_dtype)
+
     def _flydsl_mix_ok(self) -> bool:
         if self._mix_flydsl_ok is None:
             self._mix_flydsl_ok = flydsl_hc_mix_weights_supported(
@@ -377,7 +431,9 @@ class GatedResidual(nn.Module):
             hyper_input_normed = self.hc_norm(
                 hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
             ).flatten(-2)
-        if _is_npu:
+        if self._mix_q8 is not None:
+            mixed_input = self._mix_q8_forward(hyper_input_normed)
+        elif _is_npu:
             from sgl_kernel_npu.operators.hyper_conn import hc_mix
 
             mixed_input = hc_mix(

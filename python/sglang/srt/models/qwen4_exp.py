@@ -113,13 +113,39 @@ from sglang.srt.runtime_context import (
     get_parallel,
     linear_attn_parallel_group,
 )
-from sglang.srt.utils import is_cuda, is_npu, logger
+from sglang.srt.utils import get_bool_env_var, is_cuda, is_npu, logger
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
 
 if _is_npu:
     from sgl_kernel_npu.operators.mamba import short_conv as ple_short_conv
+
+
+_HC_MIX_WEIGHTS = {
+    ".input_mix_weight_down.weight": "down",
+    ".input_mix_weight_up.weight": "up",
+}
+
+
+def _keep_hc_mix_q8(model, name, qweight, qweight_type) -> None:
+    """gfx906: hand a Q8_0 hyper-connection mix weight's GGUF bytes to its
+    GatedResidual, which then multiplies with them directly instead of the fp16
+    copy (half the bytes, no fp16 rounding of d * q). SGLANG_GFX906_HC_Q8=0
+    keeps the fp16 weights."""
+    if qweight_type is None or int(qweight_type) != 8:  # GGML Q8_0
+        return
+    if not get_bool_env_var("SGLANG_GFX906_HC_Q8", "true"):
+        return
+    for suffix, which in _HC_MIX_WEIGHTS.items():
+        if name.endswith(suffix):
+            try:
+                module = model.get_submodule(name[: -len(suffix)])
+            except AttributeError:
+                return
+            if hasattr(module, "load_q8_mix_weight"):
+                module.load_q8_mix_weight(which, qweight)
+            return
 
 
 def _dequantize_gguf_tensor(qweight, qweight_type, dtype):
@@ -3201,6 +3227,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     )
                     weight_loader(param, deq)
                     loaded_params.add(base)
+                    _keep_hc_mix_q8(self, base, loaded_weight, wtype)
                     continue
 
             if (

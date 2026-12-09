@@ -22,9 +22,28 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
 from sglang.srt.models.qwen4_exp import Qwen4ExpModel
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_hip, is_npu
+
+try:
+    _is_gfx906 = (
+        is_hip() and "gfx906" in torch.cuda.get_device_properties(0).gcnArchName
+    )
+except Exception:
+    _is_gfx906 = False
 
 logger = logging.getLogger(__name__)
+
+
+def _fc(linear: nn.Linear, x: torch.Tensor) -> torch.Tensor:
+    """gfx906: the draft step's 1-16 rows through the GEMV (fp32 accumulation)
+    instead of a rocBLAS GEMM tile (~130 us per 2048x2048 call at 1-4 rows)."""
+    if _is_gfx906 and linear.bias is None:
+        from sglang.kernels.ops.gemm.gfx906_gemv import gemv, gemv_supported
+
+        x2 = x.reshape(-1, x.shape[-1])
+        if x2.dtype == linear.weight.dtype and gemv_supported(x2, linear.weight):
+            return gemv(x2, linear.weight).view(*x.shape[:-1], linear.weight.shape[0])
+    return linear(x)
 
 
 class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
@@ -110,13 +129,13 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
     def _fuse_residual_linear_shared(
         self, input_embeds: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
-        input_embeds = self.fc_embedding(self.pre_fc_norm_embedding(input_embeds))
+        input_embeds = _fc(self.fc_embedding, self.pre_fc_norm_embedding(input_embeds))
         orig_shape = hidden_states.shape
         hidden_states = self.pre_fc_norm_hidden(hidden_states)
         decoder_view = hidden_states.view(
             *hidden_states.shape[:-1], self.hc_count, self.hidden_size
         )
-        encoder_inputs = self.fc_hidden(decoder_view)
+        encoder_inputs = _fc(self.fc_hidden, decoder_view)
         return (input_embeds.unsqueeze(-2) + encoder_inputs).view(orig_shape)
 
     def _fuse_standard(
