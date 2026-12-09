@@ -100,6 +100,35 @@ steps) takes ~21-24 ms, so MTP gains most on code and
 structured output: ~103-107 tok/s on code, ~75-81 tok/s on an essay.
 `MEM_FRAC=0.90` leaves room for the draft's state cache on 16 GB cards.
 
+### DFlash2 (experimental, not faster here)
+
+The `RadixArk/Qwen4-35B-A3B-Dflash2` draft (5 layers, BF16 safetensors) runs, and its
+output is verified like any draft:
+
+```bash
+EXTRA="--speculative-algorithm DFLASH --speculative-draft-model-path /models/qwen4-dflash2 \
+  --speculative-draft-load-format safetensors --speculative-dflash-block-size 4 \
+  --speculative-use-block-verification" ...
+```
+
+What gfx906 needed: the candidate top-k accepts the target's GGUF `lm_head`; the draft
+keeps its residual stream and output-side convolution in fp32 (in fp16 the BF16-trained
+draft overflows by layer 3 and drafts only NaNs; `SGLANG_DFLASH_FP32_RESIDUAL=0` turns
+this off); the `sgl_kernel` shim gained `rotary_embedding`.
+
+Measured with block size 4, the most the QSA layers verify per step today:
+
+| | DFlash2, block 4 | MTP |
+|---|---|---|
+| Code | 106-107 tok/s (accept length ~3.1 of 4) | 103-107 tok/s |
+| Essay | ~62 tok/s (accept length ~1.8) | 75-81 tok/s |
+| Step | ~29 ms (draft 8.3 + verify 19.1) | ~21 ms |
+
+Not yet usable for long prompts: the 5-layer draft KV cache shrinks the token pool
+from 77,568 to 43,776, and a 32k prompt runs out of memory at `MEM_FRAC=0.90`.
+Block size 8, which the draft was trained for, needs the QSA pending index-key ring
+to hold more than one group per step.
+
 ## Setup
 
 Requirements
