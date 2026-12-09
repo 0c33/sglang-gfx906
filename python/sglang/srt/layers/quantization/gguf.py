@@ -30,7 +30,7 @@ from sglang.srt.layers.quantization.base_config import (
 )
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.utils import is_cuda, is_hip, is_musa, is_npu, is_xpu
+from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, is_musa, is_npu, is_xpu
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import (
@@ -296,6 +296,76 @@ def fused_mul_mat_gguf(
     return y
 
 
+_gfx906_q8_split = None
+
+
+def _gfx906_q8_split_enabled() -> bool:
+    """gfx906: store Q8_0 linear weights in the split row layout and multiply
+    decode / speculative-verify rows with the fp16-activation HIP GEMV
+    (``kernels/ops/gemm/q8_0_gfx906.py``). SGLANG_GFX906_Q8_GEMV=0 disables it."""
+    global _gfx906_q8_split
+    if _gfx906_q8_split is None:
+        try:
+            _gfx906_q8_split = (
+                _is_hip
+                and get_bool_env_var("SGLANG_GFX906_Q8_GEMV", "true")
+                and "gfx906"
+                in torch.cuda.get_device_properties(
+                    torch.cuda.current_device()
+                ).gcnArchName
+            )
+        except Exception:
+            _gfx906_q8_split = False
+    return _gfx906_q8_split
+
+
+def _maybe_split_q8_0(layer: torch.nn.Module) -> None:
+    """Reorder an all-Q8_0 GGUF linear weight in place to split rows (same bytes,
+    same shape) and record K on the layer; apply() then uses the HIP GEMV."""
+    if not _gfx906_q8_split_enabled():
+        return
+    qweight = layer.qweight
+    if (
+        isinstance(qweight, UninitializedParameter)
+        or qweight.dtype != torch.uint8
+        or qweight.dim() != 2
+        or not qweight.is_cuda
+    ):
+        return
+    width = qweight.shape[1]
+    shard_id = getattr(qweight, "shard_id", None)
+    if shard_id:
+        types = {int(layer.qweight_type.shard_weight_type[i]) for i in shard_id}
+        widths = {qweight.shard_offset_map[i][2] for i in shard_id}
+        if types != {int(WeightType.Q8_0)} or widths != {width}:
+            return
+    elif int(layer.qweight_type.weight_type) != int(WeightType.Q8_0):
+        return
+    if width % 34:
+        return
+    k = width // 34 * 32
+    if k % 256:
+        return
+    from sglang.kernels.ops.gemm import q8_0_gfx906
+
+    qweight.data = q8_0_gfx906.to_split(qweight.data, k)
+    layer._gguf_q8_split_k = k
+
+
+def _q8_split_mul_mat(x: torch.Tensor, w: torch.Tensor, k: int) -> torch.Tensor:
+    """x @ W.T for a split-layout Q8_0 weight (see _maybe_split_q8_0)."""
+    from sglang.kernels.ops.gemm import q8_0_gfx906
+
+    if x.shape[0] == 0:
+        return torch.empty(0, w.shape[0], dtype=x.dtype, device=x.device)
+    if x.dim() == 2 and x.shape[0] <= q8_0_gfx906.MAX_ROWS:
+        x = x.contiguous()
+        if q8_0_gfx906.supported(x, k):
+            return q8_0_gfx906.gemv(x, w, k)
+    # Prefill: back to the GGUF block layout for the MMQ kernel (one copy per call).
+    return fused_mul_mat_gguf(x, q8_0_gfx906.to_gguf(w, k), int(WeightType.Q8_0))
+
+
 def fused_moe_gguf(
     x: torch.Tensor,
     w1: torch.Tensor,
@@ -530,6 +600,8 @@ class GGUFLinearMethod(LinearMethodBase):
         # For MergedColumnParallelLinear and QKVParallelLinear, we need to
         # materialize the padded weight parameter for CUDA Graph compatibility.
         self._create_padded_weight_param(layer)
+        if type(self) is GGUFLinearMethod:
+            _maybe_split_q8_0(layer)
 
     def _create_padded_weight_param(self, layer: torch.nn.Module):
         """Create padded weight parameter for GGUF MergedLinear layer."""
@@ -589,8 +661,12 @@ class GGUFLinearMethod(LinearMethodBase):
             qweight = layer.qweight
             groups = _gguf_shard_groups(layer, shard_id)
             width = qweight.shape[1]
+            q8_k = getattr(layer, "_gguf_q8_split_k", 0)
             result = []
             for start, end, offset, qweight_type in groups:
+                if q8_k:
+                    result.append(_q8_split_mul_mat(x, qweight[start:end], q8_k))
+                    continue
                 w = (
                     qweight[start:end]
                     if offset == width
@@ -600,8 +676,12 @@ class GGUFLinearMethod(LinearMethodBase):
             out = result[0] if len(result) == 1 else torch.cat(result, axis=1)
         else:
             qweight = layer.qweight
-            qweight_type = layer.qweight_type.weight_type
-            out = fused_mul_mat_gguf(x, qweight, qweight_type)
+            q8_k = getattr(layer, "_gguf_q8_split_k", 0)
+            if q8_k:
+                out = _q8_split_mul_mat(x, qweight, q8_k)
+            else:
+                qweight_type = layer.qweight_type.weight_type
+                out = fused_mul_mat_gguf(x, qweight, qweight_type)
         if bias is not None:
             out.add_(bias)
         return out
