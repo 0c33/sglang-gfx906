@@ -28,6 +28,7 @@ exec python -m sglang.launch_server \
   --host $HOST --port $PORT --tp 2 \
   --attention-backend triton --dtype float16 --mem-fraction-static $MEM_FRAC \
   --context-length $CTX \
+  --reasoning-parser ${REASONING_PARSER:-qwen3} --tool-call-parser ${TOOL_CALL_PARSER:-qwen3_coder} \
   --ple-offload-embedding --ple-offload-backend file --ple-offload-dir '$PLE_DIR' \
   $GRAPH_FLAGS ${EXTRA:-}"
 if [ "${NO_CONTAINER:-0}" = "1" ]; then

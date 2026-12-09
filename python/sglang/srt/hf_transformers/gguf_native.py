@@ -34,6 +34,7 @@ because the checkpoint author's own config outranks anything reconstructed.
 """
 
 import os
+import re
 from functools import lru_cache
 from typing import Any, Callable, Dict, Optional
 
@@ -141,6 +142,7 @@ _PRE_TOKENIZER_REGEX = {
 }
 
 _GGML_TOKEN_TYPE_CONTROL = 3
+_TEXT_MARKUP_TOKEN = re.compile(r"</?[A-Za-z_][A-Za-z0-9_]*>")
 
 
 def build_gguf_generation_config(gguf_path: str):
@@ -210,6 +212,12 @@ def build_gguf_tokenizer(gguf_path: str, **kwargs: Any):
     control_ids = [
         i for i, t in enumerate(token_types) if t == _GGML_TOKEN_TYPE_CONTROL
     ]
+    # GGUF converters type every added token CONTROL, but Qwen's HF tokenizers keep
+    # the bare markup tags (<think>, </think>, <tool_call>, <tool_response>, ...)
+    # non-special: they stay whole tokens yet decode as text, which the reasoning
+    # and tool-call parsers need. Skipping them with the specials left
+    # "reasoning</think>answer" as "reasoninganswer". <|...|> tokens stay special.
+    markup_ids = {i for i in control_ids if _TEXT_MARKUP_TOKEN.fullmatch(tokens[i])}
     # Every token keeps its GGUF id in the BPE vocab, control tokens included:
     # `tokenizers` re-numbers an added token whose id the model vocab does not
     # know (appending it after the vocab), so with the control tokens left out a
@@ -236,7 +244,7 @@ def build_gguf_tokenizer(gguf_path: str, **kwargs: Any):
                 "lstrip": False,
                 "rstrip": False,
                 "normalized": False,
-                "special": True,
+                "special": i not in markup_ids,
             }
             for i in control_ids
         ],
@@ -305,7 +313,11 @@ def build_gguf_tokenizer(gguf_path: str, **kwargs: Any):
         token_of("padding_token_id"),
         token_of("unknown_token_id"),
     }
-    additional = [tokens[i] for i in control_ids if tokens[i] not in named]
+    additional = [
+        tokens[i]
+        for i in control_ids
+        if tokens[i] not in named and i not in markup_ids
+    ]
 
     return PreTrainedTokenizerFast(
         tokenizer_object=backend,
