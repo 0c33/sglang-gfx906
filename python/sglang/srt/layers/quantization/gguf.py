@@ -72,6 +72,29 @@ elif _is_musa:
     _musa_apply_gguf_moe_weights = resolve_gguf_moe_weights("musa")
 elif _is_npu:
     from gguf import dequantize as gguf_dequantize
+elif _is_hip:
+    # gfx906 has no CUDA wheel: the sgl_kernel shim supplies torch/Triton
+    # fallbacks for the GGUF kernels (dequantize, matmul, MoE gather) plus the
+    # activation/reduction ops.  see gfx906/shims/sgl_kernel/.
+    from sgl_kernel import gelu_and_mul, moe_sum, silu_and_mul
+    from sgl_kernel.quantization import (
+        _triton_matmul as _hip_matmul,
+        ggml_dequantize,
+        ggml_moe_a8,
+        ggml_moe_a8_vec,
+        ggml_mul_mat_a8,
+        ggml_mul_mat_vec_a8,
+    )
+
+    try:  # compiled gfx906 GGUF kernels (see gfx906/shims/sgl_kernel)
+        from sgl_kernel.quantization import GFX906_GGUF_KERNELS as _gfx906_gguf_kernels
+        from sgl_kernel.quantization import (
+            ggml_moe_get_block_size as _gfx906_moe_block_size,
+        )
+    except ImportError:
+        _gfx906_gguf_kernels = False
+if not _is_hip:
+    _gfx906_gguf_kernels = False
 
 logger = logging.getLogger(__name__)
 
@@ -188,6 +211,8 @@ MMQ_QUANT_TYPES = STANDARD_QUANT_TYPES | KQUANT_TYPES
 
 
 def ggml_moe_get_block_size(qweight_type: int) -> int:
+    if _gfx906_gguf_kernels:
+        return _gfx906_moe_block_size(qweight_type)
     # MOE_X in the CUDA/MUSA GGUF MMQ kernels is 4. The released wheel's
     # Tensor-free metadata operator has no catch-all dispatch registration.
     return (
@@ -219,6 +244,25 @@ def fused_mul_mat_gguf(
         return torch.empty(x.shape[0], qweight.shape[0], dtype=x.dtype, device=x.device)
     # there is no need to call any kernel for fp16/bf16
     if qweight_type in UNQUANTIZED_TYPES:
+        if qweight.dtype == torch.uint8:
+            # gguf-py has no numpy bfloat16: BF16 tensors arrive as raw byte
+            # pairs.  Reinterpret them; multiplying the bytes as numbers gives
+            # outputs ~1000x too large (Qwen4 PLE key/value, QSA indexer q/k).
+            qweight = qweight.contiguous().view(
+                torch.bfloat16 if qweight_type == WeightType.BF16 else torch.float16
+            )
+        if _is_hip:
+            from sglang.kernels.ops.gemm.gfx906_gemv import gemv, gemv_supported
+
+            # Decode rows read the weight in its own dtype; no per-call cast copy.
+            if gemv_supported(x, qweight):
+                return gemv(x, qweight)
+        if qweight.dtype != x.dtype:
+            qweight = qweight.to(x.dtype)
+        if _is_hip:
+            # rocBLAS gemm_ex is shape-flaky on gfx906, so route the plain
+            # fp16/bf16 matmul through the validated Triton kernel instead.
+            return _hip_matmul(x, qweight)
         return x @ qweight.T
     # enable MMVQ in contiguous batching with batch_size=1
     if x.shape[0] <= mmvq_safe and qweight_type in MMVQ_QUANT_TYPES:
@@ -265,6 +309,12 @@ def fused_moe_gguf(
             apply_gguf_moe_weights(out, topk_weights, topk_ids)
         elif native_musa:
             _musa_apply_gguf_moe_weights(out, topk_weights, topk_ids)
+        elif _is_hip:
+            # One kernel: weight, skip inactive slots, and sum the top-k rows.
+            from sglang.kernels.ops.gfx906_ops import moe_weighted_sum
+
+            moe_weighted_sum(out, topk_weights, topk_ids, out_hidden_states)
+            return
         else:
             out.masked_fill_(inactive.reshape(-1, 1), 0.0)
             valid_weights = topk_weights.masked_fill(inactive, 0.0)
@@ -272,7 +322,7 @@ def fused_moe_gguf(
         moe_sum(out.view(*topk_ids.shape, -1), out_hidden_states)
 
     native_musa = _is_musa and _musa_apply_gguf_moe_weights is not None
-    if _is_musa and not native_musa:
+    if not _is_cuda and not native_musa and not _is_hip:
         inactive = topk_ids < 0
     out_hidden_states = torch.empty_like(x)
     # unless we decent expert reuse we are better off running moe_vec kernel
@@ -280,6 +330,9 @@ def fused_moe_gguf(
         qweight_type2 in MMQ_QUANT_TYPES
         and qweight_type in MMQ_QUANT_TYPES
         and x.shape[0] > 64
+        # gfx906 has no moe_align_block_size; its vector MoE kernel takes any
+        # token count (the IQ-typed trunk layers already prefill through it).
+        and not _is_hip
     ):
         num_tokens, _ = x.shape
         E, N, _ = w1.shape
@@ -470,7 +523,11 @@ class GGUFLinearMethod(LinearMethodBase):
         qweight = layer.qweight
         shard_id_map = qweight.shard_id_map
         shard_id = qweight.shard_id
-        if len(data_container := qweight.data_container) > 1:
+        # A single shard (e.g. a fused-in-checkpoint projection loaded as one
+        # shard_id=None entry) still needs the padded parameter + offset map so
+        # apply() can slice it uniformly; only skip padding when there are no
+        # shards at all (whole-weight modules use the non-shard path in apply).
+        if len(data_container := qweight.data_container) >= 1:
             dtype = {data.dtype for data in data_container}
             assert len(dtype) == 1, ValueError(
                 f"Data container has mixed dtypes: {dtype}"
@@ -512,19 +569,22 @@ class GGUFLinearMethod(LinearMethodBase):
         shard_id = layer.qweight.shard_id
 
         if shard_id:
-            # dequantize shard weights respectively
-            shard_id = _ordered_gguf_shard_ids(shard_id)
+            # One quantize + matmul per run of storage-adjacent shards with the
+            # same quant type and full row width: a row slice of the padded
+            # parameter is already contiguous, so no per-call weight copy, and the
+            # outputs come back concatenated in shard order.
             qweight = layer.qweight
+            groups = _gguf_shard_groups(layer, shard_id)
+            width = qweight.shape[1]
             result = []
-            for idx in shard_id:
-                start, end, offset = layer.qweight.shard_offset_map[idx]
-                qweight_type = layer.qweight_type.shard_weight_type[idx]
-                result.append(
-                    fused_mul_mat_gguf(
-                        x, qweight[start:end, :offset].contiguous(), qweight_type
-                    )
+            for start, end, offset, qweight_type in groups:
+                w = (
+                    qweight[start:end]
+                    if offset == width
+                    else qweight[start:end, :offset].contiguous()
                 )
-            out = torch.cat(result, axis=1)
+                result.append(fused_mul_mat_gguf(x, w, qweight_type))
+            out = result[0] if len(result) == 1 else torch.cat(result, axis=1)
         else:
             qweight = layer.qweight
             qweight_type = layer.qweight_type.weight_type
@@ -532,6 +592,30 @@ class GGUFLinearMethod(LinearMethodBase):
         if bias is not None:
             out.add_(bias)
         return out
+
+
+def _gguf_shard_groups(layer, shard_id):
+    """[(row_start, row_end, byte_width, qweight_type)] for the layer's shards in
+    output order, merging storage-adjacent shards of one type and width."""
+    key = tuple(shard_id)
+    cached = getattr(layer, "_gguf_shard_groups_cache", None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    groups = []
+    for idx in _ordered_gguf_shard_ids(shard_id):
+        start, end, offset = layer.qweight.shard_offset_map[idx]
+        qweight_type = layer.qweight_type.shard_weight_type[idx]
+        if (
+            groups
+            and groups[-1][3] == qweight_type
+            and groups[-1][2] == offset
+            and groups[-1][1] == start
+        ):
+            groups[-1] = (groups[-1][0], end, offset, qweight_type)
+        else:
+            groups.append((start, end, offset, qweight_type))
+    layer._gguf_shard_groups_cache = (key, groups)
+    return groups
 
 
 class GGUFMoEMethod(FusedMoEMethodBase):
@@ -605,6 +689,23 @@ class GGUFMoEMethod(FusedMoEMethodBase):
 
         set_weight_attrs(w2_qweight_type, extra_weight_attrs)
         layer.register_parameter("w2_qweight_type", w2_qweight_type)
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        """Materialize the packed GGUF expert weights into w13_qweight/w2_qweight.
+
+        The loader fills each expert's quantized shard into ``data_container``
+        (see the fused-MoE weight loader).  ``materialize_gguf_weights`` stitches
+        those shards into the packed ``w13_qweight`` / ``w2_qweight`` Parameters so
+        ``fused_moe_gguf`` can read ``w1.shape`` / ``w1[e]`` during the MoE forward.
+
+        The Ascend method (``GGUFMoEAscendMethod``) additionally dequantizes into
+        ``w13_dequant``/``w2_dequant``; the CUDA/HIP path keeps the packed
+        quantized weights and dequantizes on the fly inside ``fused_moe_gguf``
+        (``ggml_moe_a8_vec`` / ``fused_mul_mat_gguf``), so here we only
+        materialize the packed tensors.
+        """
+        if hasattr(layer, "materialize_gguf_weights"):
+            layer.materialize_gguf_weights()
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
@@ -760,7 +861,11 @@ class GGUFLinearAscendMethod(LinearMethodBase):
         qweight = layer.qweight
         shard_id_map = qweight.shard_id_map
         shard_id = qweight.shard_id
-        if len(data_container := qweight.data_container) > 1:
+        # A single shard (e.g. a fused-in-checkpoint projection loaded as one
+        # shard_id=None entry) still needs the padded parameter + offset map so
+        # apply() can slice it uniformly; only skip padding when there are no
+        # shards at all (whole-weight modules use the non-shard path in apply).
+        if len(data_container := qweight.data_container) >= 1:
             dtype = {data.dtype for data in data_container}
             assert len(dtype) == 1
             dtype = next(iter(dtype))

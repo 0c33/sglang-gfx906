@@ -2234,6 +2234,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if shared_read_ends is SharedReadEnds.PRE_REPLAY:
                 self._publish_read_done(in_graph=False)
 
+            # Model work the graph cannot capture (Qwen4 PLE rows from the host
+            # table on GPUs without HMM), on the replay's real inputs.
+            pre_replay = getattr(
+                self.model_runner.model, "prepare_decode_graph_replay", None
+            )
+            if pre_replay is not None:
+                pre_replay(forward_batch)
+
             output = self.backend.replay(self._replay_graph_key, forward_batch)
 
             if shared_read_ends is SharedReadEnds.IN_REPLAY:

@@ -84,6 +84,20 @@ _is_npu = is_npu()
 _use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
 _is_gfx95 = _is_hip and is_gfx95_supported()
 _is_gfx115 = _is_hip and is_gfx115_supported()
+# gfx906 (Vega20 / Radeon Pro VII) has no native bf16 ALU, so hipblasGemmEx
+# with HIP_R_16BF returns HIPBLAS_STATUS_INTERNAL_ERROR; bf16 GEMMs are routed
+# through the validated Triton matmul instead (the route the GGUF path already
+# uses). See UnquantizedLinearMethod.apply.
+try:
+    _is_gfx906 = (
+        _is_hip and "gfx906" in torch.cuda.get_device_properties(0).gcnArchName
+    )
+except Exception:
+    _is_gfx906 = False
+if _is_gfx906:
+    from sgl_kernel.quantization import _triton_matmul
+else:
+    _triton_matmul = None
 # AITER picks the GEMM kernel, tile and split-K by the number of tokens, so
 # initialize_bf16_gemm_config sets this on gfx95 in deterministic mode and
 # unquantized layers then skip AITER.
@@ -1190,6 +1204,28 @@ class UnquantizedLinearMethod(LinearMethodBase):
             # RowParallelLinear holds its bias on TP rank 0 only, and FlashInfer
             # syncs each tuning call across TP ranks.
             _bf16_low_m_autotune(x, layer.weight, bias)
+        if _is_gfx906 and x.is_cuda and x.shape[-1] == layer.weight.shape[-1]:
+            # Decode-size rows: rocBLAS spends ~0.3 ms on an M=1 GEMM over a 1 MiB
+            # weight (the MoE router); the GEMV kernel streams it in ~7 us.
+            from sglang.kernels.ops.gemm.gfx906_gemv import gemv, gemv_supported
+
+            flat = x.reshape(-1, x.shape[-1])
+            if gemv_supported(flat, layer.weight):
+                out = gemv(flat, layer.weight).view(*x.shape[:-1], -1)
+                return out if bias is None else out + bias
+        if (
+            _is_gfx906
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and layer.weight.dtype == torch.bfloat16
+        ):
+            # gfx906 has no native bf16 ALU: hipblasGemmEx(HIP_R_16BF) returns
+            # HIPBLAS_STATUS_INTERNAL_ERROR, so route bf16 GEMMs through the
+            # validated Triton matmul instead (the same route the GGUF path uses).
+            flat = x.contiguous().view(-1, x.shape[-1])
+            out = _triton_matmul(flat, layer.weight)
+            out = out.view(*x.shape[:-1], -1)
+            return out if bias is None else out + bias
         return F.linear(x, layer.weight, bias)
 
     def apply_with_addend(

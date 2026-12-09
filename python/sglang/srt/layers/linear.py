@@ -722,6 +722,34 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
         # initialize GGUF param after we know the quantize type
         is_gguf_weight = getattr(param, "is_gguf_weight", False)
         is_gguf_weight_type = getattr(param, "is_gguf_weight_type", False)
+        # A GGUF tensor fused on disk (e.g. Qwen4's attn_qkv_gate -> in_proj_qkvz,
+        # ssm_beta_alpha -> in_proj_ba) arrives without a shard id.  Split it into
+        # its logical outputs first and TP-shard each one; narrowing the fused
+        # tensor as one block would hand rank r a slice of the wrong components.
+        fused_gguf = (
+            loaded_shard_id is None
+            and (is_gguf_weight or is_gguf_weight_type)
+            and len(self.output_sizes) > 1
+        )
+        if fused_gguf and is_gguf_weight_type:
+            for shard_id in range(len(self.output_sizes)):
+                param.data[shard_id].copy_(loaded_weight)
+                param.shard_weight_type[shard_id] = loaded_weight.item()
+            return
+        if fused_gguf:
+            output_dim = getattr(param, "output_dim", None)
+            if sum(self.output_sizes) != loaded_weight.size(output_dim):
+                raise ValueError(
+                    f"fused GGUF tensor has {loaded_weight.size(output_dim)} outputs, "
+                    f"expected {sum(self.output_sizes)} ({self.output_sizes})"
+                )
+            offset = 0
+            for shard_id, size in enumerate(self.output_sizes):
+                self.weight_loader(
+                    param, loaded_weight.narrow(output_dim, offset, size), shard_id
+                )
+                offset += size
+            return
         if is_gguf_weight_type:
             param.data[loaded_shard_id].copy_(loaded_weight)
             param.shard_weight_type[loaded_shard_id] = loaded_weight.item()

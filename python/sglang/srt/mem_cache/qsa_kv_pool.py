@@ -39,8 +39,15 @@ def _index_k_bytes(*, kv_heads: int, head_dim: int, dtype: torch.dtype) -> int:
 QSA_INDEXER_DTYPE_CHOICES = ("auto", "bfloat16", "fp8_e4m3")
 
 
-def resolve_qsa_indexer_dtype(name: str) -> torch.dtype:
-    """Storage dtype of the compressed QSA indexer cache for a CLI value."""
+def resolve_qsa_indexer_dtype(
+    name: str, model_dtype: Optional[torch.dtype] = None
+) -> torch.dtype:
+    """Storage dtype of the compressed QSA indexer cache for a CLI value.
+
+    ``auto`` follows an fp16 model (gfx906 and other GPUs without native bf16):
+    the fused indexer kernels only emit their input dtype or fp8."""
+    if name == "auto" and model_dtype == torch.float16:
+        return torch.float16
     if name in ("auto", "bfloat16"):
         return torch.bfloat16
     if name == "fp8_e4m3":
@@ -117,7 +124,14 @@ class QSATokenToKVPool(HybridLinearKVPool):
         quant_method=None,
         post_capture_active: bool = False,
         qsa_indexer_dtype: torch.dtype = torch.bfloat16,
+        qsa_state_dtype: torch.dtype = torch.bfloat16,
     ):
+        if qsa_state_dtype not in (torch.bfloat16, torch.float16):
+            raise ValueError(
+                f"QSA pending ring dtype must be bfloat16 or float16, got {qsa_state_dtype}"
+            )
+        # The fused prep kernels type the ring as the model's compute dtype.
+        self.index_state_dtype = qsa_state_dtype
         if page_size <= 1 or page_size % qsa_compress_ratio != 0:
             raise ValueError(
                 "compressed QSA requires a paged full-KV cache with the page "
@@ -166,10 +180,21 @@ class QSATokenToKVPool(HybridLinearKVPool):
         self.qsa_index_kv_heads = int(qsa_index_kv_heads)
         self.qsa_token_topk = int(qsa_token_topk)
         self.qsa_block_topk = self.qsa_token_topk // self.qsa_compress_ratio
-        if qsa_indexer_dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+        if qsa_indexer_dtype not in (
+            torch.bfloat16,
+            torch.float16,
+            torch.float8_e4m3fn,
+        ):
             raise ValueError(
-                "QSA compressed indexer cache dtype must be bfloat16 or "
+                "QSA compressed indexer cache dtype must be bfloat16, float16 or "
                 f"float8_e4m3fn, got {qsa_indexer_dtype}"
+            )
+        if qsa_indexer_dtype in (torch.bfloat16, torch.float16) and (
+            qsa_indexer_dtype != qsa_state_dtype
+        ):
+            raise ValueError(
+                f"QSA compressed indexer cache dtype {qsa_indexer_dtype} must match "
+                f"the model dtype {qsa_state_dtype} (or be float8_e4m3fn)"
             )
         # Storage dtype of the compressed keys and the index Q (the GEMM operands).
         self.qsa_compressed_dtype = qsa_indexer_dtype

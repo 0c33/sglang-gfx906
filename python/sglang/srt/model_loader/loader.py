@@ -1181,6 +1181,28 @@ class DefaultModelLoader(BaseModelLoader):
             with device_loading_context(module, target_device):
                 quant_method.process_weights_after_loading(module)
         finalize_gfx115_weight_padding(model)
+        # Diagnostic: enumerate any params left uninitialized after the
+        # per-module process_weights_after_loading pass. These are the params
+        # whose weight_loader never populated them (e.g. lm_head / embeddings
+        # whose GGUF weight landed in a sibling attribute). Surfacing them here
+        # turns the whack-a-mole first-forward crash into a single report.
+        try:
+            from torch.nn.parameter import UninitializedTensorMixin as _UTM
+
+            _uninit = [
+                name
+                for name, p in model.named_parameters()
+                if isinstance(p, _UTM)
+            ]
+            if _uninit:
+                logger.warning(
+                    "%d parameters still uninitialized after "
+                    "process_weights_after_loading: %s",
+                    len(_uninit),
+                    _uninit,
+                )
+        except Exception as _e:
+            logger.debug("uninitialized-parameter check failed: %s", _e)
 
     @staticmethod
     def restore_weights_before_loading(model, target_device):

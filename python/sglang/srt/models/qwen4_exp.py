@@ -121,6 +121,21 @@ _is_npu = is_npu()
 if _is_npu:
     from sgl_kernel_npu.operators.mamba import short_conv as ple_short_conv
 
+
+def _dequantize_gguf_tensor(qweight, qweight_type, dtype):
+    """Dequantize a packed GGUF tensor to ``dtype``.
+
+    Plain ``nn.Parameter`` destinations (embeddings, norms, hyper-connections,
+    PLE tables, indexer projections) receive ``.qweight``-suffixed tensors from
+    the GGUF iterator but carry no quant-aware ``weight_loader``.  This helper
+    dequantizes them in-place-compatible fashion so they can be routed through
+    the default loader.  Imported lazily so the CUDA/MUSA/NPU fast paths are
+    untouched; the sgl_kernel shim supplies torch/Triton fallbacks on HIP.
+    """
+    from sglang.srt.layers.quantization.gguf import dequantize_gguf_weight
+
+    return dequantize_gguf_weight(qweight, qweight_type, dtype)
+
 # Decode/verify-sized batches only: at prefill sizes both chains are compute
 # bound and serializing them on one stream is faster than contending.
 _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD = 1024
@@ -1044,15 +1059,26 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         )
         # CUDA prefill gathers may stage file-backed rows on the host.
         table_path = getattr(host_table, "_sglang_ple_file_path", None)
+        self._table_path = table_path  # GGUF loader: reuse a complete table
         self._stages_on_host = (
             not _is_npu
             and table_path is not None
             and torch.cuda.is_available()
             and device_faults_pageable_pages(torch.cuda.current_device())
         )
+        # A GPU without HMM cannot dereference the host table pointer from the
+        # gather kernel (hipErrorIllegalAddress on gfx906), so EVERY gather must
+        # stage its rows into device memory first -- not just the large ones.
+        self._force_stage_gathers = (
+            torch.cuda.is_available()
+            and not device_faults_pageable_pages(torch.cuda.current_device())
+        )
         # The host copy advises its rows' pages through this descriptor first.
         self._table_fd = (
-            os.open(table_path, os.O_RDONLY) if self._stages_on_host else None
+            os.open(table_path, os.O_RDONLY)
+            if table_path is not None
+            and (self._stages_on_host or self._force_stage_gathers)
+            else None
         )
         cpu_weight = nn.Parameter(host_table, requires_grad=False)
         for name, value in vars(source_weight).items():
@@ -1110,7 +1136,12 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             table, ids = self.weight, flat_ids
             vocab_start = self.shard_indices.org_vocab_start_index
             vocab_end = self.shard_indices.org_vocab_end_index
-            if self._gathers_on_host(flat_ids):
+            if self._force_stage_gathers and torch.cuda.is_current_stream_capturing():
+                # Captured decode: the kernel reads rows that
+                # ``stage_for_graph`` copies in before every replay.
+                table, ids = self._graph_stage_view(flat_ids)
+                vocab_start, vocab_end = 0, table.shape[0]
+            elif self._gathers_on_host(flat_ids):
                 table, ids = self._stage_rows(flat_ids, vocab_start, vocab_end)
                 vocab_start, vocab_end = 0, table.shape[0]
             elif self._file_prefetcher is not None:
@@ -1135,12 +1166,65 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             )
         return output
 
+    # Graph staging capacity in lookup rows (tokens x n-gram heads): 2 MiB of
+    # bf16 rows per 8192.  Captured graphs pin the buffer address, so it is
+    # sized once, before capture.
+    _GRAPH_STAGE_ROWS = int(os.environ.get("SGLANG_QWEN4_PLE_GRAPH_STAGE_ROWS", "65536"))
+
+    def allocate_graph_stage(self, device) -> None:
+        """Static device rows + ids that captured decode gathers read from, on a
+        GPU that cannot read the host table (no HMM).  Filled per replay."""
+        if not self._force_stage_gathers or getattr(self, "_graph_stage_table", None) is not None:
+            return
+        self._graph_stage_table = torch.zeros(
+            (self._GRAPH_STAGE_ROWS, self.embedding_dim),
+            dtype=self.weight.dtype,
+            device=device,
+        )
+        self._graph_stage_ids = torch.full(
+            (self._GRAPH_STAGE_ROWS,), -1, dtype=torch.int64, device=device
+        )
+
+    def _graph_stage_view(self, flat_ids: torch.Tensor):
+        if getattr(self, "_graph_stage_table", None) is None:
+            self.allocate_graph_stage(flat_ids.device)
+        n = flat_ids.numel()
+        if n > self._GRAPH_STAGE_ROWS:
+            raise RuntimeError(
+                f"PLE graph staging holds {self._GRAPH_STAGE_ROWS} lookup rows, "
+                f"a captured batch needs {n}; raise "
+                "SGLANG_QWEN4_PLE_GRAPH_STAGE_ROWS or lower --cuda-graph-max-bs"
+            )
+        return self._graph_stage_table, self._graph_stage_ids[:n]
+
+    def stage_for_graph(self, flat_ids: torch.Tensor) -> None:
+        """Eager, before a decode graph replay: read this step's rows from the
+        file-backed table (page cache / M.2) into the static staging buffers."""
+        flat_ids = flat_ids.reshape(-1)
+        table, ids = self._graph_stage_view(flat_ids)
+        n = flat_ids.numel()
+        if n:
+            staged, local = self._stage_rows(
+                flat_ids,
+                self.shard_indices.org_vocab_start_index,
+                self.shard_indices.org_vocab_end_index,
+            )
+            table[: staged.shape[0]].copy_(staged)
+            ids.copy_(local)
+        # Padded rows of the captured batch: outside the staged range -> zeros.
+        self._graph_stage_ids[n:].fill_(-1)
+
     def _gathers_on_host(self, flat_ids: torch.Tensor) -> bool:
         """A prefill-sized gather from the file-backed table reads its rows on the host when
         the GPU faults pageable pages through the driver (HMM): from the kernel, every row
         whose page the GPU has not mapped is a fault served one at a time, ~0.5 ms per page,
         seconds per prefill chunk. A GPU that reads through the host's page tables (GB10),
         decode-sized gathers and captured ones stay in the kernel."""
+        if self._force_stage_gathers:
+            # A GPU without HMM cannot dereference the host table pointer from the
+            # gather kernel at all, so every gather stages its rows into device
+            # memory first regardless of gather size.
+            return flat_ids.is_cuda
         return (
             self._stages_on_host
             and flat_ids.is_cuda
@@ -1477,6 +1561,28 @@ class Qwen4ExpPLELayer(nn.Module):
             self._eager_prefetch_buffer = buffer
         return buffer[:lookup_tokens]
 
+    def needs_graph_stage(self) -> bool:
+        return bool(
+            getattr(self.ple_embedding.ngram_embedding, "_force_stage_gathers", False)
+        )
+
+    def stage_graph_rows(
+        self, batch: Optional[_PLEBatch], forward_batch: ForwardBatch
+    ) -> None:
+        """Compute this step's n-gram lookups eagerly -- the same ids the captured
+        graph computes from the same inputs -- and stage their table rows."""
+        embedding = self.ple_embedding.ngram_embedding
+        if batch is None:
+            embedding.stage_for_graph(
+                forward_batch.input_ids.new_zeros((0,), dtype=torch.long)
+            )
+            return
+        ngram_ids = self.ple_embedding.compute_ngram_ids(batch)
+        lookup_ids, _ = self.ple_embedding._prepare_embedding_lookup(
+            ngram_ids, forward_batch, batch.physical_tokens
+        )
+        embedding.stage_for_graph(lookup_ids)
+
     def start_prefetch(
         self,
         batch: Optional[_PLEBatch],
@@ -1546,6 +1652,11 @@ class Qwen4ExpPLELayer(nn.Module):
             embeddings = self._consume_prefetched_embeddings(forward_batch)
         else:
             embeddings = self.ple_embedding(batch, forward_batch)
+        if embeddings.dtype != hidden_states.dtype:
+            # The table's storage dtype (e.g. a bf16 file on disk) can differ from the
+            # model dtype (fp16 on gfx906): compute in the model dtype, as the
+            # projections and the JIT norms are specialised on it.
+            embeddings = embeddings.to(hidden_states.dtype)
         if sp_active:
             embeddings = _pad_token_rows(embeddings, batch.physical_tokens)
             embeddings = layernorm_sp.shard_token_rows(
@@ -1690,6 +1801,14 @@ class _HCNorms:
     output: Optional[torch.Tensor] = None
 
 
+def _hc_params_dtype() -> torch.dtype:
+    """Hyper-connection parameter dtype: the model dtype (the loader sets it as the
+    default while building the model).  fp16 on gfx906, which has no native bf16;
+    the bf16-only branches in hyperconnection.py are Blackwell fast paths."""
+    dtype = torch.get_default_dtype()
+    return dtype if dtype in (torch.float16, torch.bfloat16) else torch.bfloat16
+
+
 def _has_ple(layer_id, config) -> bool:
     return (layer_id + 1) in config.ple_layer_ids
 
@@ -1817,7 +1936,7 @@ class Qwen4ExpLayerExtensionMixin:
         hc_config = HyperConnectionConfig(
             hc_count=self.hc_count,
             hidden_size=self.hidden_size,
-            params_dtype=torch.bfloat16,
+            params_dtype=_hc_params_dtype(),
             hc_lowrank=config.hc_lowrank,
             rms_norm_eps=config.rms_norm_eps,
             hc_per_branch_norm=True,
@@ -2313,7 +2432,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         hc_config = HyperConnectionConfig(
             hc_count=self.hc_count,
             hidden_size=self.hidden_size,
-            params_dtype=torch.bfloat16,
+            params_dtype=_hc_params_dtype(),
             hc_lowrank=config.hc_lowrank,
             rms_norm_eps=config.rms_norm_eps,
             hc_per_branch_norm=True,
@@ -2456,6 +2575,48 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         return hidden_states, aux_hidden_states
 
 
+def _qwen4_staged_ple_layers(model: "Qwen4ExpModel"):
+    if not getattr(model, "has_ple", False):
+        return []
+    out = []
+    for i in range(model.start_layer, model.end_layer):
+        ple = getattr(model.layers[i], "ple", None)
+        if ple is not None and ple.needs_graph_stage():
+            out.append(ple)
+    return out
+
+
+_qwen3_5_prepare_before_capture = Qwen4ExpModel.prepare_before_cuda_graph_capture
+
+
+def _qwen4_prepare_before_cuda_graph_capture(self, model_runner) -> None:
+    _qwen3_5_prepare_before_capture(self, model_runner)
+    for ple in _qwen4_staged_ple_layers(self):
+        ple.ple_embedding.ngram_embedding.allocate_graph_stage(
+            torch.device("cuda", torch.cuda.current_device())
+        )
+
+
+def _qwen4_prepare_decode_graph_replay(self, forward_batch: ForwardBatch) -> None:
+    """Called by the decode graph runner after the replay metadata is loaded and
+    before the graph replays: stage file-backed n-gram rows (no-HMM GPUs)."""
+    stagers = _qwen4_staged_ple_layers(self)
+    if not stagers:
+        return
+    batch = _prepare_ple_batch(
+        input_ids=forward_batch.input_ids,
+        forward_batch=forward_batch,
+        ngram_size=self.ple_ngram_size,
+        ngram_eos_token_id=self.ple_ngram_eos_token_id,
+    )
+    for ple in stagers:
+        ple.stage_graph_rows(batch, forward_batch)
+
+
+Qwen4ExpModel.prepare_before_cuda_graph_capture = _qwen4_prepare_before_cuda_graph_capture
+Qwen4ExpModel.prepare_decode_graph_replay = _qwen4_prepare_decode_graph_replay
+
+
 class Qwen4ExpVLModel(Qwen4ExpModel):
     def __init__(
         self,
@@ -2531,6 +2692,11 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         if prepare is not None:
             prepare(model_runner)
 
+    def prepare_decode_graph_replay(self, forward_batch) -> None:
+        prepare = getattr(self.model, "prepare_decode_graph_replay", None)
+        if prepare is not None:
+            prepare(forward_batch)
+
     shared_experts_appended_by_layer = True
 
     @staticmethod
@@ -2565,7 +2731,13 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
     def get_embed_and_head(self):
         embed = self.model.embed_tokens.weight if self.pp_group.is_first_rank else None
-        head = self.lm_head.weight if self.pp_group.is_last_rank else None
+        # A quantized (e.g. GGUF) head has no dense ``weight``; return None so the
+        # draft shares the whole head module (set_lm_head_from_target) instead.
+        head = (
+            getattr(self.lm_head, "weight", None)
+            if self.pp_group.is_last_rank
+            else None
+        )
         return embed, head
 
     @torch.no_grad()
@@ -2623,6 +2795,13 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         return True
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+        # llama.cpp GGUF -> HF layout (A_log, 1-centred norms, value-head order);
+        # a no-op for safetensors checkpoints.
+        from sglang.srt.model_loader.gguf_qwen4_exp import qwen4_exp_gguf_transform
+
+        weights = qwen4_exp_gguf_transform(
+            weights, getattr(self.config, "text_config", self.config)
+        )
         stacked_params_mapping = [
             ("qkv_proj", "q_proj", "q"),
             ("qkv_proj", "k_proj", "k"),
@@ -2718,7 +2897,15 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 return False
             import re
 
-            match = re.search(r"\.ngram_embedding\.shard_(\d+)\.weight$", name)
+            if name.endswith(".qweight_type"):
+                # GGUF first pass: remember the quant type for the packed rows.
+                base = name[: -len(".qweight_type")] + ".weight"
+                plain_weight_types[base] = loaded_weight.item()
+                return True
+
+            match = re.search(
+                r"\.ngram_embedding\.shard_(\d+)\.(?:weight|qweight)$", name
+            )
             if not match:
                 return False
             shard_idx = int(match.group(1))
@@ -2727,6 +2914,79 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             if ple_mod is None:
                 return False
             emb = ple_mod.ngram_embedding
+            # gfx906: the GGUF iterator suffixes ".qweight" for non-F32 tensors;
+            # the PLE table is IQ4_NL-packed bytes, so dequantize before copying
+            # rows into the (fp16) embedding storage.
+            if name.endswith(".qweight"):
+                # The packed table is ~11.5 GB (IQ4_NL) and ~41 GB as bf16;
+                # dequantizing it in one call needs several times the host RAM,
+                # and each TP rank only stores its own row range.  So dequantize
+                # just this rank's rows, in chunks, on the GPU, and copy each
+                # chunk straight into the (host / file-backed) table.
+                base = name[: -len(".qweight")] + ".weight"
+                qtype = plain_weight_types.get(base)
+                if qtype is None:
+                    raise ValueError(f"PLE shard {name}: GGUF quant type missing")
+                shard_size = (
+                    emb.org_vocab_size + ple_num_sync_shards - 1
+                ) // ple_num_sync_shards
+                row_start = shard_idx * shard_size
+                row_end = row_start + loaded_weight.shape[0]
+                tp_start = emb.shard_indices.org_vocab_start_index
+                tp_end = emb.shard_indices.org_vocab_end_index
+                ov_start = max(row_start, tp_start)
+                ov_end = min(row_end, tp_end)
+                # A file-backed table that an earlier boot filled from the same
+                # source rows is reused (saves rewriting ~20 GB per rank).  The
+                # marker is written only after a complete, fsync'd fill.
+                table_path = getattr(emb, "_table_path", None)
+                marker = f"{table_path}.src" if table_path else None
+                fingerprint = None
+                if marker is not None:
+                    import hashlib
+
+                    h = hashlib.sha256(
+                        repr((qtype, ov_start, ov_end, tuple(loaded_weight.shape),
+                              str(emb.weight.dtype))).encode()
+                    )
+                    span = max(ov_end - ov_start, 1)
+                    for i in range(17):
+                        s = ov_start + span * i // 17 - row_start
+                        h.update(loaded_weight[s : s + 64].contiguous().numpy().tobytes())
+                    fingerprint = h.hexdigest()
+                    if os.path.exists(marker) and open(marker).read().strip() == fingerprint:
+                        logger.info(
+                            "PLE table: reusing %s (rows [%d, %d), source unchanged)",
+                            table_path, ov_start, ov_end,
+                        )
+                        loaded_shard_params.add(f"{mod_prefix}.ngram_embedding.weight")
+                        return True
+                    if os.path.exists(marker):
+                        os.remove(marker)
+                dev = torch.device("cuda", torch.cuda.current_device())
+                chunk_rows = 1 << 19
+                for s in range(ov_start, ov_end, chunk_rows):
+                    e = min(s + chunk_rows, ov_end)
+                    packed = loaded_weight[s - row_start : e - row_start].to(dev)
+                    rows = _dequantize_gguf_tensor(packed, qtype, emb.weight.dtype)
+                    emb.weight.data[s - tp_start : e - tp_start].copy_(rows)
+                    del packed, rows
+                torch.cuda.synchronize(dev)
+                torch.cuda.empty_cache()
+                if marker is not None:
+                    fd = os.open(table_path, os.O_RDONLY)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                    with open(marker, "w") as f:
+                        f.write(fingerprint + "\n")
+                logger.info(
+                    "PLE table: loaded rows [%d, %d) of %d from GGUF type %s",
+                    ov_start, ov_end, row_end - row_start, qtype,
+                )
+                loaded_shard_params.add(f"{mod_prefix}.ngram_embedding.weight")
+                return True
             if (
                 loaded_weight.dtype == torch.float8_e4m3fn
                 and emb.weight.dtype != torch.float8_e4m3fn
@@ -2798,6 +3058,15 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         loaded_buffers: Set[str] = set()
         loaded_shard_params: Set[str] = set()
         skipped_visual_count = 0
+        # gfx906 GGUF intercepts.  The iterator suffixes every non-F32 tensor
+        # with ".qweight" (and emits a ".qweight_type" scalar first).  Plain
+        # nn.Parameter destinations carry no quant-aware weight_loader, so we
+        # stash the quant type per base name here and dequantize on the ".qweight"
+        # pass.  The indexer q/k projections arrive as two BF16 tensors that
+        # must be concatenated into the fused index_qk_proj, so their dequantized
+        # halves are stashed here until both halves are present.
+        plain_weight_types = {}
+        indexer_qk_parts = {}
 
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:
@@ -2834,6 +3103,105 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 raise ValueError(
                     f"unsupported PLE weight layout (expected shard_N shards): {name}"
                 )
+
+            # --- gfx906 GGUF plain-parameter intercepts -------------------------
+            # The GGUF iterator suffixes every non-F32 tensor with ".qweight"
+            # (and emits a ".qweight_type" scalar first).  Quantized params carry
+            # their own weight_loader (is_gguf_weight); plain nn.Parameter
+            # destinations (embeddings, norms, hyper-connections, indexer
+            # projections) do not, so dequantize here and route through the
+            # default loader.  Quantized params fall through to the dispatch
+            # below (their weight_loader handles the packed bytes).
+            if name.endswith(".qweight_type"):
+                base = name[: -len(".qweight_type")] + ".weight"
+                plain_weight_types[base] = loaded_weight.item()
+                param = params_dict.get(base)
+                if param is not None and not getattr(
+                    param, "is_gguf_weight", False
+                ):
+                    continue
+            if name.endswith(".qweight"):
+                base = name[: -len(".qweight")] + ".weight"
+                wtype = plain_weight_types.get(base)
+                # indexer q/k arrive as two BF16 tensors fused into the
+                # index_qk_proj parameter; concat once both halves are present.
+                if ".indexer.q_proj.qweight" in name or (
+                    ".indexer.k_proj.qweight" in name
+                ):
+                    prefix = name.split(".indexer.")[0]
+                    parts = indexer_qk_parts.setdefault(prefix, {})
+                    if ".indexer.q_proj.qweight" in name:
+                        parts["q"] = _dequantize_gguf_tensor(
+                            loaded_weight, wtype, torch.float16
+                        )
+                    else:
+                        parts["k"] = _dequantize_gguf_tensor(
+                            loaded_weight, wtype, torch.float16
+                        )
+                    if "q" in parts and "k" in parts:
+                        q = parts.pop("q")
+                        k = parts.pop("k")
+                        # The fused projection is registered as ``qweight``
+                        # (GGUFLinearMethod registers qweight/qweight_type, not
+                        # weight), so target the qweight param; its weight_loader
+                        # materializes the UninitializedParameter and copies the
+                        # concatenated dequantized tensor into it.
+                        target = prefix + ".indexer.index_qk_proj.qweight"
+                        param = params_dict.get(target)
+                        if param is not None:
+                            deq = torch.cat([q, k], dim=0)
+                            weight_loader = getattr(
+                                param, "weight_loader", default_weight_loader
+                            )
+                            weight_loader(param, deq)
+                            loaded_params.add(target)
+                        # Mirror the GGUF type id onto the fused param so
+                        # fused_mul_mat_gguf takes the unquantized path (BF16
+                        # source -> type 30).  Without this the qweight_type
+                        # stays at its default (0/F32) and the fused projection
+                        # would still work, but the type tag would be wrong.
+                        qtype_param = params_dict.get(
+                            prefix + ".indexer.index_qk_proj.qweight_type"
+                        )
+                        if qtype_param is not None and wtype is not None:
+                            qtype_param.weight_type = wtype
+                    continue
+                param = params_dict.get(base)
+                if param is not None and not getattr(
+                    param, "is_gguf_weight", False
+                ):
+                    deq = _dequantize_gguf_tensor(
+                        loaded_weight, wtype, param.dtype
+                    )
+                    # hc_*_down_inject ships 256 "down" rows fused with 4
+                    # "inject" rows; split the inject rows into block_inject.
+                    if base.endswith(
+                        "input_mix_weight_down.weight"
+                    ) and deq.shape[0] == 260:
+                        inject_name = base.replace(
+                            "input_mix_weight_down", "block_inject_weight"
+                        )
+                        inject_param = params_dict.get(inject_name)
+                        if inject_param is not None:
+                            weight_loader = getattr(
+                                inject_param,
+                                "weight_loader",
+                                default_weight_loader,
+                            )
+                            weight_loader(inject_param, deq[256:260])
+                            loaded_params.add(inject_name)
+                            deq = deq[:256]
+                    if (
+                        deq.shape != param.shape
+                        and deq.numel() == param.numel()
+                    ):
+                        deq = deq.reshape(param.shape)
+                    weight_loader = getattr(
+                        param, "weight_loader", default_weight_loader
+                    )
+                    weight_loader(param, deq)
+                    loaded_params.add(base)
+                    continue
 
             if (
                 self.config.tie_word_embeddings
@@ -2892,7 +3260,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     param_name, weight_name, expert_id, shard_id = mapping
                     if weight_name not in name:
                         continue
-                    if "visual" in name or self.config.encoder_only:
+                    if "visual" in name or getattr(self.config, "encoder_only", False):
                         continue
                     is_expert_weight = True
                     mapped_name = name.replace(weight_name, param_name)
@@ -2959,6 +3327,17 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                         weight_loader = getattr(
                             param, "weight_loader", default_weight_loader
                         )
+                        # Plain parameters (no quant-aware weight_loader) may
+                        # need a reshape when the checkpoint stores a differently
+                        # shaped tensor that still has the right element count
+                        # (e.g. shared_expert_gate (N,) -> (1, N), conv1d
+                        # (out, k) -> (out, 1, k)).
+                        if (
+                            not getattr(param, "is_gguf_weight", False)
+                            and loaded_weight.shape != param.shape
+                            and loaded_weight.numel() == param.numel()
+                        ):
+                            loaded_weight = loaded_weight.reshape(param.shape)
                         weight_loader(param, loaded_weight)
                     else:
                         logger.warning(

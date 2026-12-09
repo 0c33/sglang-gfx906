@@ -27,7 +27,12 @@ def _get_best_config(total_q: int):
     if is_batch_invariant_mode_enabled():
         return (32, 4, 2)
     table = _H20_CONFIGS if "H20" in torch.cuda.get_device_name(0) else _L20_CONFIGS
-    return next(cfg for limit, cfg in table if total_q <= limit)
+    block_n, warps, stages = next(cfg for limit, cfg in table if total_q <= limit)
+    if torch.version.hip is not None:
+        # 64 KiB LDS per workgroup on gfx906/gfx908/gfx90a: the 256-wide K and V
+        # tiles of BLOCK_N=64 with two stages need 66 KiB. One stage of 32 fits.
+        block_n, stages = min(block_n, 32), 1
+    return block_n, warps, stages
 
 
 @triton.jit

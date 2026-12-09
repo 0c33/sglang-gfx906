@@ -262,6 +262,18 @@ class MRotaryEmbedding(RotaryEmbedding):
         self._match_cos_sin_cache_dtype(query)
         if positions.ndim == 2 and self.mrope_section:
             return self.forward_triton(positions, query, key)
+        if (
+            _is_hip
+            and positions.ndim == 1
+            and self.mrope_section
+            and fused_set_kv_buffer_arg is None
+        ):
+            # Text rows carry one position for every MRoPE axis, which makes the
+            # fused [3, T] kernel exactly plain RoPE: one kernel instead of the
+            # ~18-op native chain (gfx906 decode is launch-bound).
+            return self.forward_triton(
+                positions.unsqueeze(0).expand(3, -1).contiguous(), query, key
+            )
         return self.forward_native(positions, query, key, fused_set_kv_buffer_arg)
 
     def forward_triton(

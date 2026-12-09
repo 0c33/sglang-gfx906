@@ -50,6 +50,13 @@ GGUF_NATIVE_CONFIG_BUILDERS: Dict[str, Callable[[str], PretrainedConfig]] = {
     "muse-glimmer": MuseGlimmerConfig.from_gguf,
 }
 
+# Architectures transformers' GGUF loader rejects at its arch gate, whose
+# tokenizer/generation-config the readers below still build (they are
+# architecture-agnostic). "qwen4exp" ships a sidecar config.json, so the config
+# half never needs a builder here; the native path is the only way into its
+# tokenizer and generation config either way.
+_GGUF_NATIVE_ARCHES = {"qwen4exp"}
+
 
 def _read_gguf_metadata(gguf_path):
     path = os.path.abspath(os.fspath(gguf_path))
@@ -93,7 +100,9 @@ def has_native_gguf_support(gguf_path: str) -> bool:
     arch = read_gguf_architecture(gguf_path)
     if arch in GGUF_NATIVE_CONFIG_BUILDERS:
         return True
-    return arch == "dflash" and is_plain_dflash_gguf(gguf_path)
+    if arch == "dflash" and is_plain_dflash_gguf(gguf_path):
+        return True
+    return arch in _GGUF_NATIVE_ARCHES
 
 
 def build_gguf_config(gguf_path: str) -> PretrainedConfig:
@@ -120,6 +129,15 @@ _PRE_TOKENIZER_REGEX = {
     ),
     "gpt-4o": _GPT4O_SPLIT_REGEX,
     "llama4": _GPT4O_SPLIT_REGEX,
+    # Qwen3.5/Qwen4 family: letter-runs also consume Unicode combining marks
+    # (\p{M}), which the llama3 pattern above drops -- mirroring transformers'
+    # qwen3_5 PRETOKENIZE_REGEX, which Qwen4's tokenizer inherits.
+    "qwen4": (
+        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|"
+        r"[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|"
+        r"\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|"
+        r"\s*[\r\n]+|\s+(?!\S)|\s+"
+    ),
 }
 
 _GGML_TOKEN_TYPE_CONTROL = 3
@@ -192,8 +210,13 @@ def build_gguf_tokenizer(gguf_path: str, **kwargs: Any):
     control_ids = [
         i for i, t in enumerate(token_types) if t == _GGML_TOKEN_TYPE_CONTROL
     ]
-    control = set(control_ids)
-    vocab = {tok: i for i, tok in enumerate(tokens) if i not in control}
+    # Every token keeps its GGUF id in the BPE vocab, control tokens included:
+    # `tokenizers` re-numbers an added token whose id the model vocab does not
+    # know (appending it after the vocab), so with the control tokens left out a
+    # mid-vocab block like Qwen4's (<|im_start|> = 248045) came back as 248288+
+    # -- padding slots -- and every chat prompt fed the model garbage markers.
+    # The added-token pass still matches them first, so BPE never merges into one.
+    vocab = {tok: i for i, tok in enumerate(tokens)}
 
     def token_of(key):
         idx = meta.get(f"tokenizer.ggml.{key}")

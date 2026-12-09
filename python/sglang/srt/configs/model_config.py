@@ -1404,6 +1404,10 @@ class ModelConfig:
             self.hf_config.architectures[0] = "Qwen4ExpForCausalLMMTP"
             text_config = self.hf_text_config
             text_config.num_nextn_predict_layers = 1
+            # A GGUF checkpoint stores the MTP block after the decoder layers
+            # (blk.{num_hidden_layers}); remember where before shrinking.
+            if getattr(text_config, "mtp_gguf_block", None) is None:
+                text_config.mtp_gguf_block = int(text_config.num_hidden_layers)
             # layers_block_type follows layer_types, not num_hidden_layers,
             # so both must shrink for the draft's full_attention_layer_ids to be [0].
             text_config.num_hidden_layers = 1
@@ -2379,6 +2383,9 @@ class ModelConfig:
             "quark_mxfp4",
             "inkling2",
             "minimax_m3_nvfp4",
+            # gfx906 / ROCm: GGUF (W4A16 / W8A16) via the sgl_kernel shim +
+            # the HIP branch in layers/quantization/gguf.py.
+            "gguf",
         ]
         if is_gfx95_supported():
             rocm_supported_quantization.append("modelopt_fp8")

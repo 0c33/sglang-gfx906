@@ -1757,6 +1757,25 @@ def gguf_quant_weights_iterator(
         "ffn_down_exps": "down_proj",  # down projection
     }
 
+    # Packed experts bypass the name map, so take each block's HF layer prefix
+    # from its mapped router (blk.N.ffn_gate_inp -> <prefix>mlp.gate). The map
+    # may send a block elsewhere than model.layers.N (a Qwen4 MTP draft loads
+    # blk.40 as model.layers.0) or nowhere; with no router entries at all the
+    # old model.layers.N naming applies.
+    import re as _re
+
+    moe_prefix: Dict[int, str] = {}
+    for _key, _val in gguf_to_hf_name_map.items():
+        _m = _re.fullmatch(r"blk\.(\d+)\.ffn_gate_inp\.weight", _key)
+        if _m and _val.endswith("mlp.gate.weight"):
+            moe_prefix[int(_m.group(1))] = _val[: -len("mlp.gate.weight")]
+
+    def _expert_base(layer_id: int) -> Optional[str]:
+        if not moe_prefix:
+            return f"model.layers.{layer_id}.mlp.experts."
+        prefix = moe_prefix.get(layer_id)
+        return None if prefix is None else prefix + "mlp.experts."
+
     # First pass: yield weight types
     for tensor in reader.tensors:
         weight_type = tensor.tensor_type
@@ -1778,19 +1797,27 @@ def gguf_quant_weights_iterator(
                 weight_pattern = match.group(2)
                 hf_weight_name = MOE_WEIGHT_PATTERNS.get(weight_pattern)
 
-                if hf_weight_name and weight_type.name != "F32":
+                base = _expert_base(layer_id)
+                if base is not None and hf_weight_name and weight_type.name != "F32":
                     # Yield weight type for each expert
                     weight = tensor.data
                     num_experts = weight.shape[0]
                     for expert_id in range(num_experts):
-                        hf_name = f"model.layers.{layer_id}.mlp.experts.{expert_id}.{hf_weight_name}.qweight_type"
+                        hf_name = f"{base}{expert_id}.{hf_weight_name}.qweight_type"
                         yield hf_name, torch.tensor(weight_type)
         elif tensor_name in gguf_to_hf_name_map:
             # Normal weight handling
             name = gguf_to_hf_name_map[tensor_name]
 
             if weight_type.name != "F32":
-                weight_type_name = name.replace("weight", "qweight_type")
+                # Replace only the trailing ".weight" suffix: HF names such as
+                # "input_mix_weight_up.weight" contain "weight" twice, and a
+                # blanket replace would corrupt the earlier occurrence.
+                weight_type_name = (
+                    name[: -len("weight")] + "qweight_type"
+                    if name.endswith("weight")
+                    else name
+                )
                 yield weight_type_name, torch.tensor(weight_type)
 
     # Second pass: yield actual weights
@@ -1814,16 +1841,17 @@ def gguf_quant_weights_iterator(
                 weight_pattern = match.group(2)
                 hf_weight_name = MOE_WEIGHT_PATTERNS.get(weight_pattern)
 
-                if hf_weight_name:
+                base = _expert_base(layer_id)
+                if base is not None and hf_weight_name:
                     # Packed format: [num_experts, ...]
                     num_experts = weight.shape[0]
                     for expert_id in range(num_experts):
                         expert_weight = weight[expert_id]
 
                         if weight_type.name != "F32":
-                            hf_name = f"model.layers.{layer_id}.mlp.experts.{expert_id}.{hf_weight_name}.qweight"
+                            hf_name = f"{base}{expert_id}.{hf_weight_name}.qweight"
                         else:
-                            hf_name = f"model.layers.{layer_id}.mlp.experts.{expert_id}.{hf_weight_name}.weight"
+                            hf_name = f"{base}{expert_id}.{hf_weight_name}.weight"
 
                         yield hf_name, torch.tensor(expert_weight)
         elif tensor_name in gguf_to_hf_name_map:
@@ -1831,8 +1859,24 @@ def gguf_quant_weights_iterator(
             name = gguf_to_hf_name_map[tensor_name]
 
             if weight_type.name != "F32":
-                name = name.replace("weight", "qweight")
-            param = torch.tensor(weight)
+                # Suffix-aware: only rewrite the trailing ".weight" (see above).
+                name = (
+                    name[: -len("weight")] + "qweight"
+                    if name.endswith("weight")
+                    else name
+                )
+            if weight.nbytes > (1 << 30):
+                # Multi-GB tensors (the Qwen4 n-gram table, 11.5 GB packed):
+                # torch.tensor() would copy the whole thing into RAM once per
+                # TP rank.  Hand out a zero-copy view of the read-only mmap;
+                # the consumer reads only the rows it needs.
+                import warnings
+
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    param = torch.from_numpy(weight)
+            else:
+                param = torch.tensor(weight)
             yield name, param
 
 

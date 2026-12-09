@@ -2021,6 +2021,10 @@ class FusedMoE(torch.nn.Module):
         This materializes GGUF UninitializedParameters from their data_containers.
         """
 
+        import logging
+
+        logger = logging.getLogger(__name__)
+
         for name, param in list(self.named_parameters()):
             is_gguf_weight = getattr(param, "is_gguf_weight", False)
 
@@ -2028,6 +2032,15 @@ class FusedMoE(torch.nn.Module):
                 data_container = getattr(param, "data_container", [])
                 expert_data_map = getattr(param, "expert_data_map", {})
                 tensor_shape = getattr(param, "tensor_shape", None)
+
+                _shard_ids = sorted({k[1] for k in expert_data_map.keys()})
+                _experts = sorted({k[0] for k in expert_data_map.keys()})
+                logger.debug(
+                    "materialize_gguf %s: data_container=%d expert_data_map=%d "
+                    "shard_ids=%s experts=%d tensor_shape=%s",
+                    name, len(data_container), len(expert_data_map),
+                    _shard_ids, len(_experts), tensor_shape,
+                )
 
                 if data_container and tensor_shape:
                     # Determine the structure from expert_data_map
@@ -2053,6 +2066,11 @@ class FusedMoE(torch.nn.Module):
                                     fused = torch.cat([w1, w3], dim=0)
                                     weight_list.append(fused)
 
+                        logger.debug(
+                            "materialize_gguf %s: %d/%d experts%s",
+                            name, len(weight_list), num_experts,
+                            "" if weight_list else " (param stays uninitialized)",
+                        )
                         if weight_list:
                             stacked = torch.stack(weight_list, dim=0)
                             param.materialize(stacked.shape, dtype=stacked.dtype)
@@ -2065,6 +2083,11 @@ class FusedMoE(torch.nn.Module):
                                 w2_weight = expert_weights[e]["w2"]
                                 weight_list.append(w2_weight)
 
+                        logger.debug(
+                            "materialize_gguf %s: %d/%d experts%s",
+                            name, len(weight_list), num_experts,
+                            "" if weight_list else " (param stays uninitialized)",
+                        )
                         if weight_list:
                             stacked = torch.stack(weight_list, dim=0)
                             param.materialize(stacked.shape, dtype=stacked.dtype)

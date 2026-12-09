@@ -444,7 +444,9 @@ def advise_rows_willneed(fd: int, rows: torch.Tensor, row_bytes: int) -> int:
     of pages advised, and stops at the first call that fails.
     """
     global _WILLNEED_FAILED
-    if rows.numel() == 0:
+    if fd is None or rows.numel() == 0:
+        # fd=None: the table is not file-backed (e.g. the pinned backend), so
+        # there is no page cache to prefetch into; the gather reads it directly.
         return 0
     first = rows.to(torch.int64) * row_bytes
     pages = torch.cat(

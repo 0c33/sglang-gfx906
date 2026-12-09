@@ -3060,7 +3060,14 @@ class KVCacheConfigurator:
                 qsa_compress_ratio=qsa_profile.compress_ratio,
                 qsa_token_topk=qsa_profile.budget,
                 num_request_slots=req_to_token_pool.req_to_token.shape[0],
-                qsa_indexer_dtype=resolve_qsa_indexer_dtype(qsa_indexer_dtype),
+                qsa_indexer_dtype=resolve_qsa_indexer_dtype(
+                    qsa_indexer_dtype, self.model_config.dtype
+                ),
+                qsa_state_dtype=(
+                    torch.float16
+                    if self.model_config.dtype == torch.float16
+                    else torch.bfloat16
+                ),
             )
         if self.modelslim_cache_layout is not None:
             full_pool_class = partial(

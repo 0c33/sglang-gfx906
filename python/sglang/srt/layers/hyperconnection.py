@@ -7,6 +7,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
+from sglang.kernels.ops.gemm.gfx906_gemv import hc_mix as gfx906_hc_mix
+from sglang.kernels.ops.gemm.gfx906_gemv import (
+    hc_mix_supported as gfx906_hc_mix_supported,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_fused_available,
@@ -18,6 +22,31 @@ from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
 
 _use_aiter = envs.SGLANG_USE_AITER.get() and is_hip()
 _is_npu = is_npu()
+# gfx906 (Vega20) has no native bf16: hipblasGemmEx(HIP_R_16BF) returns
+# HIPBLAS_STATUS_INTERNAL_ERROR, and Inductor's pad_mm pass benchmarks exactly
+# that GEMM.  Rows above the fused Triton mix kernel's cap (16) used to reach it
+# on the first real prefill.  Route these GEMMs through the validated Triton
+# matmul (same as UnquantizedLinearMethod) and run the two helpers eagerly.
+try:
+    _is_gfx906 = (
+        is_hip() and "gfx906" in torch.cuda.get_device_properties(0).gcnArchName
+    )
+except Exception:
+    _is_gfx906 = False
+
+
+def _hc_linear(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    if not _is_gfx906:
+        return F.linear(x, w)
+    from sgl_kernel.quantization import _triton_matmul
+
+    from sglang.kernels.ops.gemm.gfx906_gemv import gemv, gemv_supported
+
+    flat = x.reshape(-1, x.shape[-1])
+    if gemv_supported(flat, w):
+        return gemv(flat, w).reshape(*x.shape[:-1], w.shape[0])
+    y = _triton_matmul(flat, w)
+    return y.reshape(*x.shape[:-1], w.shape[0])
 
 
 @lru_cache(None)
@@ -216,9 +245,9 @@ class GatedResidual(nn.Module):
             hs: int,
         ) -> torch.Tensor:
             input_mix_weight = F.silu(
-                F.linear(hyper_input_normed, input_mix_weight_down) / hc
+                _hc_linear(hyper_input_normed, input_mix_weight_down) / hc
             )
-            input_mix_weight = F.linear(input_mix_weight, input_mix_weight_up)
+            input_mix_weight = _hc_linear(input_mix_weight, input_mix_weight_up)
             input_mix_weight = torch.sigmoid(input_mix_weight)
             input_mix_weight = input_mix_weight.unflatten(-1, (hc, hs))
             output = (
@@ -236,7 +265,7 @@ class GatedResidual(nn.Module):
         ) -> torch.Tensor:
             R = residual.unflatten(-1, (hc, hs))
             block_inject_weight_out = 2 * torch.sigmoid(
-                F.linear(normed_residual, block_inject_weight) / hc
+                _hc_linear(normed_residual, block_inject_weight) / hc
             )
             injection = block_output.unsqueeze(-2) * block_inject_weight_out.unsqueeze(
                 -1
@@ -249,8 +278,12 @@ class GatedResidual(nn.Module):
         # Disable torch.compile on NPU; NPU graph capture remains unchanged.
         # TODO: Re-enable after both fresh-cache and cached-restart tests pass
         # on NPU with compatible dependencies.
-        self._mix_compute = torch.compile(_mix_compute, disable=_is_npu)
-        self._combine_compute = torch.compile(_combine_compute, disable=_is_npu)
+        self._mix_compute = torch.compile(
+            _mix_compute, disable=_is_npu or _is_gfx906
+        )
+        self._combine_compute = torch.compile(
+            _combine_compute, disable=_is_npu or _is_gfx906
+        )
 
     def _flydsl_mix_ok(self) -> bool:
         if self._mix_flydsl_ok is None:
@@ -384,6 +417,24 @@ class GatedResidual(nn.Module):
             mixed_input = hc_mix(hyper_input_normed, *self._mix_flydsl_weights).to(
                 self.params_dtype
             )
+        elif (
+            _is_gfx906
+            and hyper_input_normed.shape[0] <= 8
+            and gfx906_hc_mix_supported(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+            )
+        ):
+            # No float atomics on gfx906: the persistent kernel's CAS-emulated
+            # atomics cost ~180 us per mix; two atomic-free GEMV passes ~35 us.
+            mixed_input = gfx906_hc_mix(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+                self.hc_count,
+                self.hidden_size,
+            ).to(self.params_dtype)
         elif fused_hc_mix_supported(
             hyper_input_normed,
             self.input_mix_weight_down.weight,

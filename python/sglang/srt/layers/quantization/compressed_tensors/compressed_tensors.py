@@ -135,6 +135,7 @@ class CompressedTensorsConfig(QuantizationConfig):
     ):
         super().__init__()
         self.ignore = ignore
+        self.gfx906_plain_prefixes = None
         self.quant_format = quant_format
         # Map from [target -> scheme]
         self.target_scheme_map = target_scheme_map
@@ -1374,6 +1375,14 @@ class CompressedTensorsConfig(QuantizationConfig):
             layer_name, ignore=self.ignore, fused_mapping=self.packed_modules_mapping
         ):
             return None
+        # gfx906 fix: some checkpoint linears are plain bf16 (in_proj_a/b,
+        # some out_proj); the ignore-list prefix mapping cannot match them.
+        # Trust checkpoint contents (gfx906_plain_prefixes from the loader) instead.
+        plain = getattr(self, "gfx906_plain_prefixes", None)
+        if plain:
+            for pfx in plain:
+                if layer_name == pfx or layer_name.startswith(pfx + "."):
+                    return None
 
         # Will be empty for models with only sparsity
         if self.target_scheme_map:

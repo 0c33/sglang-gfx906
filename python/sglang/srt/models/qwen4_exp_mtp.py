@@ -192,6 +192,90 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         assert hc_hidden_states.shape[-1] == self.hc_count * self.hidden_size
         logits_output.hidden_states = hc_hidden_states
 
+    def load_weights(self, weights, is_mtp: bool = False):
+        it = iter(weights)
+        first = next(it, None)
+        if first is None:
+            return set()
+
+        def chained():
+            yield first
+            yield from it
+
+        # GGUF streams yield every ".qweight_type" before any tensor data.
+        if not first[0].endswith(".qweight_type"):
+            return super().load_weights(chained(), is_mtp=is_mtp)
+        return self._load_gguf_weights(chained())
+
+    def _load_gguf_weights(self, weights):
+        """MTP block of the target GGUF (gguf_name_maps.build_qwen4_exp_mtp_name_map).
+
+        The decoder layer and the final HC mixer go through the target's GGUF
+        loader (llama.cpp->HF transforms, stacked/expert/indexer packing). The
+        nextn fusion tensors are handled here: ``eh_proj`` [H, 2H] (input columns
+        [embedding | hidden stream], as gfx906-vllm's MTP applies it to
+        cat(e, h_g)) splits into fc_embedding / fc_hidden, and the two pre-fc
+        Gemma norms are stored 1-centred (1 + w) like every Qwen4 GGUF norm.
+        """
+        import types
+
+        from sglang.srt.models.qwen4_exp import (
+            Qwen4ExpForConditionalGeneration,
+            _dequantize_gguf_tensor,
+        )
+
+        if self._mtp_input_fusion != self._fuse_residual_linear_shared:
+            raise NotImplementedError("Qwen4 GGUF MTP expects hc_count > 1")
+        params = dict(self.named_parameters())
+        dtype = self.fc_embedding.weight.dtype
+        hs = self.hidden_size
+        loaded = set()
+        eh_type = None
+
+        def filtered():
+            nonlocal eh_type
+            for name, w in weights:
+                if name == "eh_proj.qweight_type":
+                    eh_type = int(w)
+                    continue
+                if name in ("eh_proj.qweight", "eh_proj.weight"):
+                    full = (
+                        _dequantize_gguf_tensor(w, eh_type, torch.float32)
+                        if name.endswith(".qweight")
+                        else w.float()
+                    ).reshape(hs, 2 * hs)
+                    for pname, part in (
+                        ("fc_embedding.weight", full[:, :hs]),
+                        ("fc_hidden.weight", full[:, hs:]),
+                    ):
+                        params[pname].data.copy_(part.to(dtype))
+                        loaded.add(pname)
+                    continue
+                if name in ("pre_fc_norm_embedding.weight", "pre_fc_norm_hidden.weight"):
+                    params[name].data.copy_((w.float() - 1.0).to(params[name].dtype))
+                    loaded.add(name)
+                    continue
+                yield name, w
+
+        # The target's loader reads only these from ``self``.
+        self.start_layer, self.end_layer = 0, 1
+        self.language_model_only = True
+        self._load_qwen4_exp_ple_buffer = types.MethodType(
+            Qwen4ExpForConditionalGeneration._load_qwen4_exp_ple_buffer, self
+        )
+        loaded |= Qwen4ExpForConditionalGeneration.load_weights(self, filtered())
+        unloaded = sorted(
+            n for n in params
+            if n not in loaded and not n.startswith(("lm_head.", "model.embed_tokens."))
+        )
+        if unloaded:
+            logger.warning("Qwen4 GGUF MTP: parameters not loaded: %s", unloaded)
+        missing = {"fc_embedding.weight", "fc_hidden.weight",
+                   "pre_fc_norm_embedding.weight", "pre_fc_norm_hidden.weight"} - loaded
+        if missing:
+            raise ValueError(f"Qwen4 GGUF MTP: tensors not found: {sorted(missing)}")
+        return loaded
+
     @torch.no_grad()
     def forward(
         self,

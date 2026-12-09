@@ -165,13 +165,22 @@ def mamba_v2_sharded_weight_loader(
             # - the ignore is for a mundane mypy error as it does not
             #   seem to handle slices well.
             # https://github.com/python/mypy/issues/2410
-            param.data[
+            param_slice = param.data[
                 boundary : (boundary + take), ...  # type: ignore[misc]
-            ] = loaded_weight[
-                loaded_start_idx : (
-                    loaded_start_idx + take
-                )  # type: ignore[misc]
-            ]  # type: ignore[misc]
+            ]
+            loaded_slice = loaded_weight[
+                loaded_start_idx : (loaded_start_idx + take)  # type: ignore[misc]
+            ]
+            # Depthwise conv weights are checkpoints as [out, kernel] (2D) but the
+            # nn.Conv1d depthwise parameter is [out, in=1, kernel] (3D). When the
+            # loaded weight has fewer dims than the param, reshape the slice so the
+            # assignment lines up (no-op when ranks already match).
+            if loaded_slice.shape != param_slice.shape:
+                loaded_slice = loaded_slice.reshape(param_slice.shape)
+            param_slice = param.data[
+                boundary : (boundary + take), ...  # type: ignore[misc]
+            ]
+            param_slice.copy_(loaded_slice)
 
             # move indexing boundaries
             boundary += shard_size

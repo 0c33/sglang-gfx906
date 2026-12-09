@@ -762,7 +762,7 @@ def current_device_stream(device):
 
 def get_amdgpu_memory_capacity():
     try:
-        # Run rocm-smi and capture the output
+        # Run rocminfo and capture the output
         result = subprocess.run(
             [
                 "rocminfo | grep 'gfx' -A 100 | grep 'Pool 1' -A 5 | grep 'Size:' | awk '{print $2}'"
@@ -772,25 +772,28 @@ def get_amdgpu_memory_capacity():
             shell=True,
             text=True,
         )
-        if result.returncode != 0:
-            raise RuntimeError(f"rocm-smi error: {result.stderr.strip()}")
-
-        # Parse the output to extract memory values in MiB
+        # Parse the output to extract memory values in MiB. rocminfo is absent
+        # on some ROCm installs (e.g. gfx906 / ROCm 10.2), so tolerate a
+        # non-zero exit and empty output instead of raising.
         memory_values = [
             float(mem.split("(")[0].strip()) / 1024
             for mem in result.stdout.strip().split("\n")
+            if mem.split("(")[0].strip()
         ]
+        if memory_values:
+            return min(memory_values)
 
-        if not memory_values:
-            raise ValueError("No GPU memory values found.")
+    except Exception:
+        pass
 
-        # Return the minimum memory value
-        return min(memory_values)
-
-    except FileNotFoundError:
-        raise RuntimeError(
-            "rocm-smi not found. Ensure AMD ROCm drivers are installed and accessible."
-        )
+    # rocminfo/rocm-smi absent or reported nothing: fall back to the device
+    # memory torch itself reports (single device; GPUs are homogeneous here).
+    if torch.cuda.is_available():
+        try:
+            return torch.cuda.get_device_properties(0).total_memory / (1 << 20)
+        except Exception:
+            pass
+    return None
 
 
 def _get_device_sm_via_nvml(device_id: int = 0) -> Optional[int]:

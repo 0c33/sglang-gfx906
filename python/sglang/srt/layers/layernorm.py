@@ -14,12 +14,35 @@
 """Fused operators for normalization layers."""
 
 import logging
+import os
 from functools import lru_cache
 from typing import Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+# gfx906 fix (SGLANG_FP16_ACT_CLAMP): this bf16-native model family has very
+# large activations (~3.3e4 in early layers, >1e5 deeper). gfx906 has no bf16,
+# so in fp16 anything >=65504 becomes Inf, which cascades Inf*0=NaN through
+# RMSNorm and yields NaN logits (degenerate output). Clamping the activation at
+# the residual-add / RMSNorm-output boundary stops the Inf->NaN cascade.
+# 0 = disabled. The strata engine avoids this entirely by accumulating in fp32;
+# the clamp is the fp16-path mitigation for sglang. See docs/limitations.md.
+_FP16_ACT_CLAMP = float(os.environ.get("SGLANG_FP16_ACT_CLAMP", "0") or 0)
+
+
+def _clamp_fp16_act(x):
+    """Clamp an activation tensor to +/-_FP16_ACT_CLAMP (fp16 overflow guard).
+
+    No-op when _FP16_ACT_CLAMP <= 0 or when x is already fp32 (fp32 never
+    overflows at these magnitudes). Returns x unchanged so callers can chain.
+    """
+    # fp16 only: bf16 shares fp32's exponent range, so clamping it would just
+    # distort the (large) activations of this model family.
+    if _FP16_ACT_CLAMP > 0 and x.dtype == torch.float16:
+        return x.clamp(-_FP16_ACT_CLAMP, _FP16_ACT_CLAMP)
+    return x
 
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.srt.batch_invariant_ops import (
@@ -977,6 +1000,9 @@ class RMSNorm(BaseFusedOp):
                 residual = x.clone()
             else:
                 residual = x.to(orig_dtype)
+                # gfx906: clamp the fp16 residual stream to stop the
+                # >=65504 -> Inf -> NaN cascade (see _clamp_fp16_act above).
+                residual = _clamp_fp16_act(residual)
 
         hidden_size = x.shape[-1]
         if hidden_size != self.hidden_size:
@@ -1003,6 +1029,8 @@ class RMSNorm(BaseFusedOp):
             x = self.weight * x.to(orig_dtype)
         else:
             x = (x * self.weight).to(orig_dtype)
+        # gfx906: clamp the fp16 output before it leaves the norm (>=65504 -> Inf).
+        x = _clamp_fp16_act(x)
 
         if residual is None:
             return x
@@ -1345,8 +1373,12 @@ class GemmaRMSNorm(BaseFusedOp):
             if post_residual_addition is not None:
                 residual = residual + post_residual_addition
             x = x + residual
+            if _FP16_ACT_CLAMP > 0:
+                x = _clamp_fp16_act(x)
             residual = x
 
+        if _FP16_ACT_CLAMP > 0:
+            x = _clamp_fp16_act(x)
         x = x.float()
         variance = x.pow(2).mean(dim=-1, keepdim=True)
         x = x * torch.rsqrt(variance + self.variance_epsilon)
