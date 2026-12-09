@@ -236,8 +236,21 @@ def fused_mul_mat_gguf(
 ) -> torch.Tensor:
     if qweight_type in IMATRIX_QUANT_TYPES:
         mmvq_safe = 8 if qweight.shape[0] > 5120 else 16
+    elif qweight.shape[0] > 5120:
+        # gfx906's MMQ is slow for a few rows (speculative verify: 2-4 tokens),
+        # and its MMVQ kernels take up to 16 rows for Q4/Q6_K and 8 for the
+        # other types (same caps as ttdxq/gfx906-vllm for this kernel library).
+        if _is_hip and qweight_type in MMQ_QUANT_TYPES:
+            mmvq_safe = (
+                16
+                if qweight_type
+                in (WeightType.Q4_0, WeightType.Q4_1, WeightType.Q4_K, WeightType.Q6_K)
+                else 8
+            )
+        else:
+            mmvq_safe = 2
     else:
-        mmvq_safe = 2 if qweight.shape[0] > 5120 else 6
+        mmvq_safe = 6
     # HACK: when doing chunked prefill we don't generate output tokens
     # so input to logits generator is empty which causes invalid parameter
     if x.shape[0] == 0:

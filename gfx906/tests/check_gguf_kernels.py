@@ -23,10 +23,20 @@ def cos(a, b):
 for suf in (() if len(sys.argv) > 3 else ("attn_q.weight", "attn_output.weight", "ffn_gate_shexp.weight", "ffn_down_shexp.weight")):
     t = T[f"blk.{blk}.{suf}"]
     w = ref(t); q = raw(t)
-    for m in (1, 3, 8, 64, 296):
+    for m in (1, 2, 3, 4, 8, 16, 17, 64, 296):
         x = torch.randn(m, w.shape[1], device="cuda", dtype=torch.float16)
         y = fused_mul_mat_gguf(x, q, int(t.tensor_type)).float()
         print(f"dense {suf:24s} {t.tensor_type.name:6s} M={m:3d}: cos {cos(y, x.float() @ w.T):.5f}", flush=True)
+
+if len(sys.argv) <= 3:
+    # LM head (Q6_K, > 5120 rows): a row slice keeps the fp32 reference small.
+    t = next(t for t in r.tensors if t.name == "output.weight")
+    q = raw(t)[:16384]
+    w = torch.from_numpy(np.array(dequantize(np.array(t.data)[:16384], t.tensor_type), dtype=np.float32)).cuda()
+    for m in (1, 3, 4, 8, 16):
+        x = torch.randn(m, w.shape[1], device="cuda", dtype=torch.float16)
+        y = fused_mul_mat_gguf(x, q, int(t.tensor_type)).float()
+        print(f"dense output.weight[:16384]  {t.tensor_type.name:6s} M={m:3d}: cos {cos(y, x.float() @ w.T):.5f}", flush=True)
 
 g, u, d = (T[f"blk.{blk}.ffn_{p}_exps.weight"] for p in ("gate", "up", "down"))
 E = 256

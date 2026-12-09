@@ -94,20 +94,28 @@ def _topk_softmax_kernel(
     m = tl.max(x, 0)
     p = tl.exp(x - m)
     p = tl.where(mask, p, 0.0)
-    p = p / tl.sum(p, 0)
+    s = tl.sum(p, 0)
     # Selection is on the (biased) logits, the weights are their softmax probs,
     # exactly as the torch reference: topk(x) then gather(softmax(x)).
-    sel = x
+    # One reduction per pick: the logit's order-preserving int32 bits in the high
+    # word and the inverted index in the low word, so the max is the largest
+    # logit and, among equal ones, the lowest index (torch.topk tie order is
+    # unspecified). The weight is recomputed from the decoded logit.
+    bits = x.to(tl.int32, bitcast=True)
+    okey = tl.where(bits >= 0, bits, bits ^ 0x7FFFFFFF)
+    key = (okey.to(tl.int64) << 32) | (BLOCK_E - 1 - offs).to(tl.int64)
+    key = tl.where(mask, key, -9223372036854775807 - 1)
     total = 0.0
     for k in tl.static_range(K):
-        best = tl.max(sel, 0)
-        # lowest index among the maxima (torch.topk tie order is unspecified)
-        idx = tl.min(tl.where(sel == best, offs, BLOCK_E), 0)
-        wk = tl.sum(tl.where(offs == idx, p, 0.0), 0)
+        best = tl.max(key, 0)
+        idx = (BLOCK_E - 1 - (best & 0xFFFFFFFF)).to(tl.int32)
+        ob = (best >> 32).to(tl.int32)
+        xb = tl.where(ob >= 0, ob, ob ^ 0x7FFFFFFF).to(tl.float32, bitcast=True)
+        wk = tl.exp(xb - m) / s
         tl.store(id_ptr + row * K + k, idx)
         tl.store(w_ptr + row * K + k, wk)
         total += wk
-        sel = tl.where(offs == idx, -float("inf"), sel)
+        key = tl.where(key == best, -9223372036854775807 - 1, key)
     if RENORM:
         for k in tl.static_range(K):
             wk = tl.load(w_ptr + row * K + k)
@@ -143,7 +151,7 @@ def topk_softmax(
         HAS_BIAS=correction_bias is not None,
         SOFTCAP=softcap > 0,
         RENORM=bool(renormalize),
-        num_warps=4,
+        num_warps=1,  # one wave: in-wave reductions (~10 us vs ~18 us at 4 warps)
     )
     if w is not topk_weights:
         topk_weights.copy_(w)
