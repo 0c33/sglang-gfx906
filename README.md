@@ -1,7 +1,7 @@
 > **This is the `gfx906` branch: SGLang for AMD gfx906 GPUs (MI50 / MI60 / Radeon Pro VII /
 > Radeon VII) on ROCm 10.2, serving Qwen4-35B-A3B (GGUF) with TP=2.**
 > See [gfx906/README.md](gfx906/README.md) for status, numbers and setup.
-> MTP speculative decoding works (70-90 tok/s on 2x Radeon Pro VII) and is still being tuned.
+> MTP speculative decoding works: ~100 tok/s on code, ~77 tok/s on prose (2x Radeon Pro VII, 90 W each).
 
 # SGLang: Fast inference for LLMs and multimodal models
 

@@ -4,9 +4,9 @@ This branch runs **Qwen4-35B-A3B (GGUF)** with SGLang on two 16 GB gfx906 GPUs
 (tensor parallel, TP=2), on ROCm 10.2. gfx906 has been dropped by upstream ROCm,
 PyTorch, Triton and SGLang; this fork adds what is needed to run there again.
 
-> **Status: work in progress.** Plain decoding and MTP speculative decoding both
-> work and give correct output. MTP is still being tuned toward 100 tok/s on prose
-> (see [MTP](#mtp-speculative-decoding)).
+> **Status: working, still being tuned.** Plain decoding and MTP speculative
+> decoding both give correct output. With MTP, code generation runs at ~100 tok/s;
+> free prose at ~77 tok/s (see [MTP](#mtp-speculative-decoding)).
 
 ## Measured
 
@@ -16,17 +16,19 @@ batch 1:
 
 | | |
 |---|---|
-| Decode, plain, 512 tokens (essay prompt) | **62 tok/s** |
-| Decode, MTP (2 draft tokens), essay prompt | **70 tok/s** (accept length ~1.8) |
-| Decode, MTP (2 draft tokens), coding prompt | **90 tok/s** (accept length ~2.5, windows of 95-107) |
-| VRAM per GPU (weights) | 9.95 GB |
+| Decode, plain, 512 tokens (essay prompt) | **62 tok/s** (before the Q8_0 / HC kernels below) |
+| Decode, MTP (2 draft tokens), essay prompt | **77 tok/s** (accept length ~1.9) |
+| Decode, MTP (2 draft tokens), coding prompt | **99-100 tok/s** end to end (accept length ~2.5, steady windows 105-111) |
+| Prefill | ~400 tok/s (32k tokens in ~81 s); later turns reuse the cached prefix |
+| Long context | needle at 32k tokens found at depth 0.4 and 0.7 |
+| VRAM per GPU (weights) | 9.71 GB; KV cache 77k tokens at `MEM_FRAC=0.90` |
 | Host RAM for the 20B-parameter n-gram table | none pinned: file on NVMe, page cache |
 
 Correctness checks used so far: exact answers on short factual/arithmetic prompts,
 coherent long generations, prompt-logprob perplexity on a reference text, tool calls
 (qwen3_coder parser), the reasoning/content split with thinking on and off, and
 answers in English, German and Arabic. Kernels are checked against fp32 references
-(`gfx906/tests`). Not yet validated: long-context retrieval (32k+), batch > 2.
+(`gfx906/tests`), and a 32k-token needle retrieval passes. Not yet validated: batch > 2.
 
 ## What this fork changes
 
@@ -63,11 +65,19 @@ MTP draft
 - The GGUF's embedded MTP block (`blk.40`) loads as the NEXTN draft
   (`Qwen4ExpForCausalLMMTP`), sharing the target's embedding and quantized LM head.
 - Verify batches of 2-4 tokens use the MMVQ kernels (up to 16 rows for Q4/Q6_K).
+- Q8_0 linears (`attn_qkv_gate`, `ssm_out`, shared experts, ...) are stored in a
+  split row layout and multiplied with fp16 activations by a HIP GEMV for 1-8 rows
+  (`kernels/jit/csrc/gemm/q8_0_gemv_gfx906.cuh`): no 8-bit quantization of the
+  activations, ~15x lower error than the q8_1 path, faster at 1-8 rows.
+- The hyper-connection mix reads the GGUF's Q8_0 `hc_*` weights directly instead of
+  fp16 copies: half the bytes, ~260 MB less VRAM per GPU. Prefill dequantizes them
+  to the same fp16 values as before.
+- The draft's input projections (`eh_proj` halves) use the gfx906 GEMV instead of
+  rocBLAS.
 
 ## MTP (speculative decoding)
 
-Works, still being tuned. The draft is the GGUF's embedded MTP block, loaded as
-NEXTN:
+Works. The draft is the GGUF's embedded MTP block, loaded as NEXTN:
 
 ```bash
 MEM_FRAC=0.90 EXTRA="--speculative-algorithm NEXTN --speculative-num-steps 2 \
@@ -76,10 +86,10 @@ MEM_FRAC=0.90 EXTRA="--speculative-algorithm NEXTN --speculative-num-steps 2 \
 MODEL=... PLE_DIR=... gfx906/scripts/serve-qwen4.sh
 ```
 
-Acceptance depends on the text: 80-93% of drafted tokens on code (accept length
-~2.5 of 3), 40-45% on free prose (~1.8). One MTP step (verify 3 tokens + 2 draft
-steps) takes ~25.7 ms against ~16 ms for a plain step, so MTP gains most on code
-and structured output: 90 vs 62 tok/s on code, 70 vs 62 tok/s on an essay.
+Acceptance depends on the text: 70-90% of drafted tokens on code (accept length
+~2.5 of 3), 40-50% on free prose (~1.9). One MTP step (verify 3 tokens + 2 draft
+steps) takes ~23.3 ms (verify graph 17.9 ms), so MTP gains most on code and
+structured output: ~100 tok/s on code, ~77 tok/s on an essay.
 `MEM_FRAC=0.90` leaves room for the draft's state cache on 16 GB cards.
 
 ## Setup
