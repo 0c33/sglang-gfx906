@@ -5,21 +5,21 @@ This branch runs **Qwen4-35B-A3B (GGUF)** with SGLang on two 16 GB gfx906 GPUs
 PyTorch, Triton and SGLang; this fork adds what is needed to run there again.
 
 > **Status: working, still being tuned.** Plain decoding and MTP speculative
-> decoding both give correct output. With MTP, code generation runs at ~100 tok/s;
-> free prose at ~77 tok/s (see [MTP](#mtp-speculative-decoding)).
+> decoding both give correct output. With MTP, code generation runs at ~103-107 tok/s;
+> free prose at ~75-81 tok/s (see [MTP](#mtp-speculative-decoding)).
 
 ## Measured
 
 2x Radeon Pro VII (16 GB, gfx906), power-capped at 90 W each, Xeon E5-2680 v4,
 model `Qwen4-35B-A3B-abliterated-Mix-31G.gguf`, fp16 activations, decode HIP graphs on,
-batch 1:
+64k context, batch 1, cards capped at 90 W:
 
 | | |
 |---|---|
 | Decode, plain, 512 tokens (essay prompt) | **62 tok/s** (before the Q8_0 / HC kernels below) |
-| Decode, MTP (2 draft tokens), essay prompt | **77 tok/s** (accept length ~1.9) |
-| Decode, MTP (2 draft tokens), coding prompt | **99-100 tok/s** end to end (accept length ~2.5, steady windows 105-111) |
-| Prefill | ~400 tok/s (32k tokens in ~81 s); later turns reuse the cached prefix |
+| Decode, MTP (2 draft tokens), essay prompt | **75-81 tok/s** (accept length ~1.9) |
+| Decode, MTP (2 draft tokens), coding prompt | **103-107 tok/s** end to end (accept length ~2.5) |
+| Prefill | ~680 tok/s at 2k tokens, ~780 at 8k, 32k tokens in ~40 s; later turns reuse the cached prefix |
 | Long context | needle at 32k tokens found at depth 0.4 and 0.7 |
 | VRAM per GPU (weights) | 9.71 GB; KV cache 77k tokens at `MEM_FRAC=0.90` |
 | Host RAM for the 20B-parameter n-gram table | none pinned: file on NVMe, page cache |
@@ -60,6 +60,14 @@ Qwen4 on gfx906
 - The GGUF tokenizer keeps `<think>`, `<tool_call>` and the other bare markup tags
   decodable, so the qwen3 reasoning parser and qwen3_coder tool parser work.
 - 1-D positions take the Triton mrope path.
+- Prefill MoE (64+ tokens) runs the grouped gfx906 MMQ kernels on expert-sorted
+  tokens instead of one vector-kernel pass per token (3.7-5.7x per MoE layer). Its
+  activations are quantized with a block sum of the int8 values themselves
+  (`quantize_q8_1` in `gfx906_ops.py`), which keeps the Q4_K MMQ error at the vector
+  kernel's level (the stock quantizer's float sum made it 2.4x larger).
+- QSA indexer decode scoring without TileLang is a Triton kernel that reads only
+  keys below each row's length; the torch fallback scored the whole max-context
+  width in every captured step (+2.8 ms per MTP step at 64k context).
 
 MTP draft
 - The GGUF's embedded MTP block (`blk.40`) loads as the NEXTN draft
@@ -88,8 +96,8 @@ MODEL=... PLE_DIR=... gfx906/scripts/serve-qwen4.sh
 
 Acceptance depends on the text: 70-90% of drafted tokens on code (accept length
 ~2.5 of 3), 40-50% on free prose (~1.9). One MTP step (verify 3 tokens + 2 draft
-steps) takes ~23.3 ms (verify graph 17.9 ms), so MTP gains most on code and
-structured output: ~100 tok/s on code, ~77 tok/s on an essay.
+steps) takes ~21-24 ms, so MTP gains most on code and
+structured output: ~103-107 tok/s on code, ~75-81 tok/s on an essay.
 `MEM_FRAC=0.90` leaves room for the draft's state cache on 16 GB cards.
 
 ## Setup
