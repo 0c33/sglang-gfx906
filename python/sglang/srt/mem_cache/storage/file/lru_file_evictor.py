@@ -228,9 +228,17 @@ class LRUFileEvictor:
                 self._total_bytes -= cur
 
     def touch(self, suffixed_key: str, tensor_path: str) -> None:
-        """Mark key as MRU, adopting an untracked on-disk file if needed."""
+        """Mark key as MRU, adopting an untracked on-disk file if needed.
+
+        Also refreshes the file's mtime, so the LRU order survives a restart
+        (_scan_existing_files sorts by mtime) and age-based cleanup outside the
+        server sees "last used", not "first written"."""
         if not self._eviction_enabled or not self._owns(suffixed_key):
             return
+        try:
+            os.utime(tensor_path)
+        except OSError:
+            pass
         with self._lock:
             if suffixed_key in self._lru:
                 self._lru.move_to_end(suffixed_key, last=True)

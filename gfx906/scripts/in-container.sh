@@ -14,6 +14,7 @@ ROCM_HOME="${ROCM_HOME:-/opt/rocm/core-10.2}"
 MOUNTS=(-v "$REPO:$REPO" -v "$ROCM_HOME:$ROCM_HOME:ro")
 [ -n "${MODEL_DIR:-}" ] && MOUNTS+=(-v "$MODEL_DIR:$MODEL_DIR:ro")
 [ -n "${PLE_DIR:-}" ] && mkdir -p "$PLE_DIR" && MOUNTS+=(-v "$PLE_DIR:$PLE_DIR")
+[ -n "${KVCACHE_DIR:-}" ] && mkdir -p "$KVCACHE_DIR" && MOUNTS+=(-v "$KVCACHE_DIR:$KVCACHE_DIR")
 [ -d "$HOME/.local/share/uv/python" ] && MOUNTS+=(-v "$HOME/.local/share/uv/python:$HOME/.local/share/uv/python:ro")
 GROUPS_ARGS=()
 for g in video render; do

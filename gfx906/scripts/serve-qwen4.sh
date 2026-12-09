@@ -7,6 +7,12 @@
 # written once to PLE_DIR as a flat file (~19 GB) and read from there on demand
 # (page cache; resident set capped), so put PLE_DIR on a fast NVMe drive.
 # Runs inside the glibc-2.43 container unless NO_CONTAINER=1.
+#
+# KVCACHE_DIR=/nvme/kvcache: hierarchical prefix cache. Prefixes evicted from VRAM
+# move to pinned host RAM (KVCACHE_HOST_GB per GPU, default 3) and are written to
+# KVCACHE_DIR (cap KVCACHE_MAX_SIZE, default 100G; keeps KVCACHE_MIN_FREE, default
+# 50G, free on the drive), so a repeated long prompt skips most of its prefill,
+# also after a restart. Expire unused pages with gfx906/scripts/kvcache-cleanup.sh.
 set -eu
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${MODEL:?set MODEL to the .gguf file}"
@@ -31,6 +37,15 @@ exec python -m sglang.launch_server \
   --reasoning-parser ${REASONING_PARSER:-qwen3} --tool-call-parser ${TOOL_CALL_PARSER:-qwen3_coder} \
   --ple-offload-embedding --ple-offload-backend file --ple-offload-dir '$PLE_DIR' \
   $GRAPH_FLAGS ${EXTRA:-}"
+if [ -n "${KVCACHE_DIR:-}" ]; then
+  mkdir -p "$KVCACHE_DIR"
+  CMD="SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR='$KVCACHE_DIR' \
+SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE=${KVCACHE_MAX_SIZE:-100G} \
+SGLANG_HICACHE_FILE_BACKEND_MIN_FREE_SPACE=${KVCACHE_MIN_FREE:-50G} $CMD \
+  --enable-hierarchical-cache --hicache-size ${KVCACHE_HOST_GB:-3} \
+  --hicache-storage-backend file --hicache-io-backend direct"
+  export KVCACHE_DIR
+fi
 if [ "${NO_CONTAINER:-0}" = "1" ]; then
   source "$HERE/env.sh"
   eval "$CMD"
