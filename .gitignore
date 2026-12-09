@@ -282,3 +282,7 @@ artifacts/
 
 # Internal, non-published docs
 internal-docs/
+
+# gfx906 local environment (gfx906/scripts/setup.sh)
+/.venv-gfx906/
+/.cache/

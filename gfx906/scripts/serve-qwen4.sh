@@ -1,0 +1,39 @@
+#!/bin/bash
+# Serve Qwen4-35B-A3B (GGUF) on 2x gfx906 with tensor parallelism (TP=2).
+#
+#   MODEL=/models/Qwen4-35B-A3B-xxx.gguf PLE_DIR=/nvme/ple-cache gfx906/scripts/serve-qwen4.sh
+#
+# All weights except the n-gram (PLE) table live in VRAM.  The n-gram table is
+# written once to PLE_DIR as a flat file (~19 GB) and read from there on demand
+# (page cache; resident set capped), so put PLE_DIR on a fast NVMe drive.
+# Runs inside the glibc-2.43 container unless NO_CONTAINER=1.
+set -eu
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+: "${MODEL:?set MODEL to the .gguf file}"
+: "${PLE_DIR:?set PLE_DIR to a directory on a fast drive for the n-gram table}"
+SERVED_NAME="${SERVED_NAME:-qwen4-35b-a3b}"
+HOST="${HOST:-127.0.0.1}"
+PORT="${PORT:-30000}"
+MEM_FRAC="${MEM_FRAC:-0.85}"
+CTX="${CTX:-8192}"
+# Decode HIP graphs on; prefill graphs off (not validated on gfx906).
+if [ "${GRAPHS:-1}" = "1" ]; then
+  GRAPH_FLAGS="--disable-prefill-cuda-graph"
+else
+  GRAPH_FLAGS="--disable-decode-cuda-graph --disable-prefill-cuda-graph"
+fi
+CMD="SGLANG_QWEN4_PLE_FILE_SKIP_DEVICE_CHECK=1 SGLANG_LOGPROB_CHUNK_SIZE=\${SGLANG_LOGPROB_CHUNK_SIZE:-256} \
+exec python -m sglang.launch_server \
+  --model-path '$MODEL' --served-model-name '$SERVED_NAME' \
+  --host $HOST --port $PORT --tp 2 \
+  --attention-backend triton --dtype float16 --mem-fraction-static $MEM_FRAC \
+  --context-length $CTX \
+  --ple-offload-embedding --ple-offload-backend file --ple-offload-dir '$PLE_DIR' \
+  $GRAPH_FLAGS ${EXTRA:-}"
+if [ "${NO_CONTAINER:-0}" = "1" ]; then
+  source "$HERE/env.sh"
+  eval "$CMD"
+else
+  export MODEL_DIR="$(dirname "$MODEL")" PLE_DIR NAME="${NAME:-sglang-qwen4}"
+  exec "$HERE/in-container.sh" "$CMD"
+fi

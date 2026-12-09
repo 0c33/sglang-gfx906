@@ -1,0 +1,112 @@
+# SGLang on gfx906 (MI50 / MI60 / Radeon Pro VII / Radeon VII), ROCm 10.2
+
+This branch runs **Qwen4-35B-A3B (GGUF)** with SGLang on two 16 GB gfx906 GPUs
+(tensor parallel, TP=2), on ROCm 10.2. gfx906 has been dropped by upstream ROCm,
+PyTorch, Triton and SGLang; this fork adds what is needed to run there again.
+
+> **Status: work in progress.** Plain decoding works and is correct.
+> **MTP / speculative decoding is under fixing and not usable yet** (it runs, but
+> is slower than plain decoding): leave `--speculative-algorithm` unset for now
+> (see [MTP](#mtp-speculative-decoding)).
+
+## Measured
+
+2x Radeon Pro VII (16 GB, gfx906), power-capped at 90 W each, Xeon E5-2680 v4,
+model `Qwen4-35B-A3B-abliterated-Mix-31G.gguf`, fp16 activations, decode HIP graphs on,
+batch 1:
+
+| | |
+|---|---|
+| Decode, 512 generated tokens, short prompt | **53.5 tok/s** |
+| VRAM per GPU (weights) | 9.95 GB |
+| Host RAM for the 20B-parameter n-gram table | none pinned: file on NVMe, page cache |
+
+Correctness checks used so far: exact answers on short factual/arithmetic prompts,
+coherent long generations, and prompt-logprob perplexity on a reference text.
+Not yet validated: long-context retrieval (32k+), tool calling, batch > 2.
+
+## What this fork changes
+
+GGUF on gfx906
+- GGUF matmuls and MoE use the compiled gfx906 MMVQ/MMQ/MoE kernels from
+  [ttdxq/gfx906-vllm](https://github.com/ttdxq/gfx906-vllm) (loaded through the
+  `sgl_kernel` shim, `SGLANG_GFX906_GGUF_LIB`); same-type shards of fused
+  projections run as one kernel.
+- Fixes in the GGUF loader: BF16 tensors arriving as raw bytes (PLE key/value and
+  QSA indexer were ~1000x off), tokenizer control-token ids, Qwen4 name maps,
+  packed expert tensors now follow the name map.
+
+Qwen4 on gfx906
+- The n-gram (PLE) table is read from a file on disk instead of VRAM or pinned RAM.
+  gfx906 cannot read pageable host memory from a kernel (no HMM), so rows are
+  staged into a static device buffer before each decode graph replay.
+- QSA indexer and state caches follow the model dtype (fp16; gfx906 has no bf16
+  math); QSA sparse-attention block sizes fit gfx906's 64 KB LDS.
+- Triton kernels for M=1..16 decode GEMV, hyper-connection mixing, router top-k,
+  activation and MoE weighted sum (`python/sglang/kernels/ops/gfx906_ops.py`,
+  `python/sglang/kernels/ops/gemm/gfx906_gemv.py`). gfx906 has no float atomics and
+  rocBLAS is very slow at M=1, which dominated decode before these.
+- 1-D positions take the Triton mrope path.
+
+MTP draft (in progress)
+- The GGUF's embedded MTP block (`blk.40`) loads as the NEXTN draft
+  (`Qwen4ExpForCausalLMMTP`), sharing the target's embedding and quantized LM head.
+
+## MTP (speculative decoding)
+
+Under fixing, not usable yet. The draft (the GGUF's embedded MTP block, loaded as
+NEXTN) now loads and drafts correctly: with `--speculative-algorithm NEXTN
+--speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3
+--speculative-draft-model-quantization gguf`, 45-53% of drafted tokens are accepted on
+prose (accept length about 2.0). But one MTP step currently costs about twice a
+plain decode step (verifying 3 tokens reads up to 3x the experts), so end-to-end it
+is slower than plain decoding: 46.7 vs 53.5 tok/s. Leave `--speculative-algorithm`
+unset until this is fixed.
+
+## Setup
+
+Requirements
+- 2x gfx906 GPUs (16 GB each for Qwen4-35B-A3B).
+- ROCm 10.2 (runtime and rocBLAS with gfx906 kernels), e.g. at `/opt/rocm/core-10.2`.
+- glibc >= 2.43 for the prebuilt wheels (Ubuntu 26.04). On an older host, use the
+  container: `docker build -t sglang-gfx906-base:26.04 gfx906/docker`.
+- `uv`, about 25 GB free on a fast drive for the n-gram table file.
+- No `HSA_OVERRIDE_GFX_VERSION` is needed; gfx906 is detected natively.
+
+Install (downloads and SHA-256-checks the gfx906 torch 2.15 / triton 3.9 / RCCL /
+vLLM-kernel wheels from ttdxq/gfx906-vllm):
+
+```bash
+ROCM_HOME=/opt/rocm/core-10.2 gfx906/scripts/in-container.sh gfx906/scripts/setup.sh
+# or, on a glibc >= 2.43 host:  ROCM_HOME=/opt/rocm/core-10.2 gfx906/scripts/setup.sh
+```
+
+Serve (OpenAI-compatible API on port 30000):
+
+```bash
+MODEL=/models/Qwen4-35B-A3B-abliterated-Mix-31G.gguf \
+PLE_DIR=/nvme/qwen4-ple-cache \
+ROCM_HOME=/opt/rocm/core-10.2 \
+gfx906/scripts/serve-qwen4.sh
+```
+
+The first start writes the n-gram table to `PLE_DIR` (takes a few minutes); later
+starts reuse it. Useful knobs: `CTX` (context length, default 8192), `MEM_FRAC`,
+`PORT`, `HOST`, `SERVED_NAME`, `GRAPHS=0` (eager), `EXTRA` (more server flags).
+
+Tests (on one GPU, while nothing else uses it):
+
+```bash
+source gfx906/scripts/env.sh
+python gfx906/tests/test_gfx906_ops.py
+python gfx906/tests/check_gguf_kernels.py <model.gguf> 39
+```
+
+## Credits
+
+- [SGLang](https://github.com/sgl-project/sglang) (Apache-2.0): the base of this fork.
+- [ttdxq/gfx906-vllm](https://github.com/ttdxq/gfx906-vllm) (Apache-2.0): ROCm 10.2
+  gfx906 builds of PyTorch, Triton and RCCL, and the gfx906 GGUF kernels used here;
+  its Qwen4 GGUF adapter was the reference for tensor layouts.
+- [NnnHU/sglang-mi50](https://github.com/NnnHU/sglang-mi50): the original
+  `sgl_kernel` / `aiter` shim approach for gfx906.
