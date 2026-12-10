@@ -106,6 +106,7 @@ from sglang.srt.models.qwen4_exp_ple_table import (
     device_faults_pageable_pages,
     make_ple_file_prefetcher,
     make_ple_file_rss_trimmer,
+    read_rows_streamed,
 )
 from sglang.srt.runtime_context import (
     get_forward,
@@ -1106,6 +1107,16 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             and (self._stages_on_host or self._force_stage_gathers)
             else None
         )
+        # Stream every staged gather from storage (no page cache left behind) when asked.
+        self._stream_from_file = (
+            self._table_fd is not None and envs.SGLANG_QWEN4_PLE_FILE_STREAM.get()
+        )
+        if self._stream_from_file:
+            os.posix_fadvise(self._table_fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            logger.info(
+                "PLE table: streaming rows from %s (pread + page-cache drop per gather)",
+                table_path,
+            )
         cpu_weight = nn.Parameter(host_table, requires_grad=False)
         for name, value in vars(source_weight).items():
             setattr(cpu_weight, name, value)
@@ -1271,12 +1282,15 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             rows = torch.zeros(1, dtype=torch.int64)
         # [rows, row bytes], whatever the dtype.
         table = self.weight.data.view(torch.uint8)
-        # The copy below runs on one thread: queue every cold row's read first.
-        advise_rows_willneed(self._table_fd, rows, table.shape[1])
         staged = torch.empty(
             (rows.numel(), table.shape[1]), dtype=torch.uint8, pin_memory=True
         )
-        torch.index_select(table, 0, rows, out=staged)
+        if self._stream_from_file:
+            read_rows_streamed(self._table_fd, rows, table.shape[1], staged)
+        else:
+            # The copy below runs on one thread: queue every cold row's read first.
+            advise_rows_willneed(self._table_fd, rows, table.shape[1])
+            torch.index_select(table, 0, rows, out=staged)
         local = torch.full(ids.shape, -1, dtype=torch.int64)
         local[in_range] = inverse
         device = flat_ids.device

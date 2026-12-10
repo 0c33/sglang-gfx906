@@ -2075,6 +2075,11 @@ class FusedMoE(torch.nn.Module):
                             stacked = torch.stack(weight_list, dim=0)
                             param.materialize(stacked.shape, dtype=stacked.dtype)
                             param.data.copy_(stacked)
+                            # The per-expert host copies now live in the device
+                            # tensor; kept here they pinned a second copy of every
+                            # expert in host RAM (~9.4 GiB per rank, Qwen4-35B Q4_K_M).
+                            data_container.clear()
+                            expert_data_map.clear()
                     elif "w2" in name:
                         # w2 is down projection
                         weight_list = []
@@ -2092,6 +2097,11 @@ class FusedMoE(torch.nn.Module):
                             stacked = torch.stack(weight_list, dim=0)
                             param.materialize(stacked.shape, dtype=stacked.dtype)
                             param.data.copy_(stacked)
+                            # The per-expert host copies now live in the device
+                            # tensor; kept here they pinned a second copy of every
+                            # expert in host RAM (~9.4 GiB per rank, Qwen4-35B Q4_K_M).
+                            data_container.clear()
+                            expert_data_map.clear()
 
 
 @register_custom_op(out_shape="hidden_states")

@@ -432,6 +432,67 @@ def _device_attribute(attribute: int, device_index: int) -> Optional[int]:
     return None
 
 
+def _runs(sorted_ids):
+    """(first, count) of each run of consecutive integers in ``sorted_ids``."""
+    runs = []
+    for i in sorted_ids:
+        if runs and runs[-1][0] + runs[-1][1] == i:
+            runs[-1][1] += 1
+        else:
+            runs.append([i, 1])
+    return runs
+
+
+def read_rows_streamed(
+    fd: int, rows: torch.Tensor, row_bytes: int, out: torch.Tensor
+) -> None:
+    """Copy ``rows`` (sorted, distinct) of the table file open as ``fd`` into ``out``
+    ([rows, row_bytes] uint8, contiguous, CPU) without keeping them in RAM: queue every
+    page's read (``WILLNEED``, so the reads are in flight together), ``pread`` each run
+    of adjacent rows, then drop the pages from the page cache (``DONTNEED``). The table
+    is never mapped in, so nothing of it stays resident between gathers.
+
+    Plain Python on purpose: a decode step stages ~24 rows, where the fixed cost of a
+    handful of small torch CPU ops (~0.4 ms) is larger than the storage reads.
+    """
+    if rows.numel() == 0:
+        return
+    if not out.is_contiguous() or out.dtype != torch.uint8:
+        raise ValueError("read_rows_streamed needs a contiguous uint8 output")
+    if tuple(out.shape) != (rows.numel(), row_bytes):
+        raise ValueError(
+            f"read_rows_streamed output shape {tuple(out.shape)} != "
+            f"{(rows.numel(), row_bytes)}"
+        )
+    row_list = rows.tolist()
+    pages = set()
+    for row in row_list:
+        first = row * row_bytes
+        pages.update(
+            range(first >> _PAGE_SHIFT, ((first + row_bytes - 1) >> _PAGE_SHIFT) + 1)
+        )
+    page_runs = _runs(sorted(pages))
+    for page, count in page_runs:
+        os.posix_fadvise(
+            fd, page << _PAGE_SHIFT, count << _PAGE_SHIFT, os.POSIX_FADV_WILLNEED
+        )
+    buf = memoryview(out.numpy()).cast("B")
+    index = 0
+    for row, count in _runs(row_list):
+        view = buf[index * row_bytes : (index + count) * row_bytes]
+        offset = row * row_bytes
+        while len(view):
+            got = os.preadv(fd, [view], offset)
+            if got <= 0:
+                raise OSError(f"PLE table: short read at byte {offset}")
+            view, offset = view[got:], offset + got
+        index += count
+    for page, count in page_runs:
+        os.posix_fadvise(
+            fd, page << _PAGE_SHIFT, count << _PAGE_SHIFT, os.POSIX_FADV_DONTNEED
+        )
+
+
 def advise_rows_willneed(fd: int, rows: torch.Tensor, row_bytes: int) -> int:
     """Queue the page-cache reads of ``rows`` of the file-backed table open as ``fd``
     and return once they are queued: ``posix_fadvise(WILLNEED)``, one call per run

@@ -4,8 +4,9 @@
 #   MODEL=/models/Qwen4-35B-A3B-xxx.gguf PLE_DIR=/nvme/ple-cache gfx906/scripts/serve-qwen4.sh
 #
 # All weights except the n-gram (PLE) table live in VRAM.  The n-gram table is
-# written once to PLE_DIR as a flat file (~19 GB) and read from there on demand
-# (page cache; resident set capped), so put PLE_DIR on a fast NVMe drive.
+# written once to PLE_DIR as a flat file (~19 GB per GPU) and streamed from it:
+# each lookup reads its rows with pread and drops them from the page cache again,
+# so the table takes no RAM. Put PLE_DIR on a fast NVMe drive.
 # Runs inside the glibc-2.43 container unless NO_CONTAINER=1.
 #
 # KVCACHE_DIR=/nvme/kvcache: hierarchical prefix cache. Prefixes evicted from VRAM
@@ -28,7 +29,10 @@ if [ "${GRAPHS:-1}" = "1" ]; then
 else
   GRAPH_FLAGS="--disable-decode-cuda-graph --disable-prefill-cuda-graph"
 fi
+# The n-gram table streams from the file on every lookup (no page cache kept in RAM);
+# the heap that startup freed goes back to the OS once before serving.
 CMD="SGLANG_QWEN4_PLE_FILE_SKIP_DEVICE_CHECK=1 SGLANG_LOGPROB_CHUNK_SIZE=\${SGLANG_LOGPROB_CHUNK_SIZE:-256} \
+SGLANG_QWEN4_PLE_FILE_STREAM=\${SGLANG_QWEN4_PLE_FILE_STREAM:-1} SGLANG_MALLOC_TRIM_AFTER_INIT=\${SGLANG_MALLOC_TRIM_AFTER_INIT:-1} \
 exec python -m sglang.launch_server \
   --model-path '$MODEL' --served-model-name '$SERVED_NAME' \
   --host $HOST --port $PORT --tp 2 \

@@ -368,6 +368,14 @@ class Envs:
     # sizes the KV pool. Cap its resident set; 0 disables the trim.
     SGLANG_QWEN4_PLE_FILE_RSS_BUDGET_GB = EnvFloat(8.0)
     SGLANG_QWEN4_PLE_FILE_RSS_INTERVAL_S = EnvFloat(30.0)
+    # --ple-offload-backend file on a GPU that stages its gathers through host memory
+    # (no HMM, e.g. gfx906): read each gather's rows with pread and drop their pages
+    # from the page cache again, so the table streams from storage on every lookup
+    # instead of accumulating in RAM. Costs one storage read per looked-up row.
+    SGLANG_QWEN4_PLE_FILE_STREAM = EnvBool(False)
+    # Return the heap that startup (weight loading, graph capture) freed but glibc
+    # malloc kept mapped, once, before the scheduler enters its event loop.
+    SGLANG_MALLOC_TRIM_AFTER_INIT = EnvBool(False)
     SGLANG_PREFETCH_BLOCK_SIZE_MB = EnvInt(16)
     SGLANG_GEMMA_OUT_OF_PLACE_POSITION_MUTATION = EnvBool(False)
     SGLANG_ENABLE_WEIGHT_LOADER_V2 = EnvBool(False)

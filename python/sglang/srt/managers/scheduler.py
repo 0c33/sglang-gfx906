@@ -7788,7 +7788,29 @@ class Scheduler(
         pass
 
 
+def _release_startup_heap() -> None:
+    """``malloc_trim(0)`` once after init (``SGLANG_MALLOC_TRIM_AFTER_INIT``): weight
+    loading frees many multi-MB host buffers that glibc keeps in its heap, so the
+    scheduler would otherwise hold that memory as resident for its whole life."""
+    if not envs.SGLANG_MALLOC_TRIM_AFTER_INIT.get():
+        return
+    import ctypes
+
+    try:
+        trim = ctypes.CDLL("libc.so.6").malloc_trim
+    except (OSError, AttributeError):
+        logger.info("malloc_trim unavailable (not glibc); startup heap kept")
+        return
+    before = psutil.Process().memory_info().rss
+    trim(0)
+    after = psutil.Process().memory_info().rss
+    logger.info(
+        "malloc_trim after init: resident %.2f -> %.2f GiB", before / 2**30, after / 2**30
+    )
+
+
 def dispatch_event_loop(scheduler: Scheduler):
+    _release_startup_heap()
     if scheduler.server_args.enable_pd_role_switch:
         return role_switch.run_event_loop_supervisor(
             scheduler,
